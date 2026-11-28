@@ -1,0 +1,238 @@
+//! mp.weixin.qq.com 公众号管理平台接口（非官方，浏览器同源接口）：
+//! token 获取、按名称搜索公众号、按时间范围分页拉取文章列表。
+//!
+//! 使用前提：在浏览器中登录任意公众号管理平台（如学校的），把 Cookie 提供给工具。
+//! 接口限频时自动退避重试。
+
+use anyhow::{anyhow, bail, Context, Result};
+use rand::Rng;
+use regex::Regex;
+use serde_json::Value;
+use std::time::Duration;
+
+/// 搜索到的公众号。
+#[derive(Debug, Clone)]
+pub struct BizAccount {
+    pub fakeid: String,
+    pub nickname: String,
+    pub signature: String,
+    pub round_head_img: String,
+}
+
+/// 文章元信息。
+#[derive(Debug, Clone)]
+pub struct ArticleMeta {
+    pub title: String,
+    pub link: String,
+    pub create_time: i64,
+}
+
+/// 从登录后的平台首页 URL / 302 跳转中提取 token。
+pub fn extract_token_from_url(url: &str) -> Option<String> {
+    let re = Regex::new(r"[?&]token=(\d+)").unwrap();
+    re.captures(url).map(|c| c[1].to_string())
+}
+
+/// 用已登录 Cookie 获取平台 token：GET mp.weixin.qq.com 并跟随跳转，
+/// 登录有效时最终 URL 会带 token 参数。
+pub fn fetch_token(client: &reqwest::blocking::Client) -> Result<String> {
+    let resp = client
+        .get("https://mp.weixin.qq.com/")
+        .send()
+        .context("访问 mp.weixin.qq.com 失败")?;
+    let final_url = resp.url().to_string();
+    if let Some(token) = extract_token_from_url(&final_url) {
+        return Ok(token);
+    }
+    Err(anyhow!(
+        "未能获取平台 token，登录凭证可能已失效。请在\"设置\"中重新登录获取 Cookie。"
+    ))
+}
+
+fn base_resp_err(v: &Value) -> Option<(i64, String)> {
+    let ret = v["base_resp"]["ret"].as_i64()?;
+    let msg = v["base_resp"]["err_msg"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_string();
+    Some((ret, msg))
+}
+
+/// 按名称/微信号搜索公众号。
+pub fn search_biz(
+    client: &reqwest::blocking::Client,
+    token: &str,
+    query: &str,
+) -> Result<Vec<BizAccount>> {
+    let text = client
+        .get("https://mp.weixin.qq.com/cgi-bin/searchbiz")
+        .query(&[
+            ("action", "search_biz"),
+            ("begin", "0"),
+            ("count", "5"),
+            ("query", query),
+            ("token", token),
+            ("lang", "zh_CN"),
+            ("f", "json"),
+            ("ajax", "1"),
+        ])
+        .send()
+        .context("请求 searchbiz 接口失败")?
+        .text()
+        .context("读取 searchbiz 响应失败")?;
+
+    let v: Value = serde_json::from_str(&text).context("searchbiz 返回的不是合法 JSON")?;
+    if let Some((ret, msg)) = base_resp_err(&v) {
+        if ret != 0 {
+            bail!("搜索公众号失败：ret={ret}，err={msg}（{}）", frequ_hint(ret));
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(list) = v["list"].as_array() {
+        for it in list {
+            out.push(BizAccount {
+                fakeid: it["fakeid"].as_str().unwrap_or_default().to_string(),
+                nickname: it["nickname"].as_str().unwrap_or_default().to_string(),
+                signature: it["signature"].as_str().unwrap_or_default().to_string(),
+                round_head_img: it["round_head_img"].as_str().unwrap_or_default().to_string(),
+            });
+        }
+    }
+    if out.is_empty() {
+        bail!("未搜索到该公众号，请确认名称/微信号，或登录凭证是否有效");
+    }
+    Ok(out)
+}
+
+fn frequ_hint(ret: i64) -> String {
+    match ret {
+        200013 | 200002 => "接口限频，请稍后再试".to_string(),
+        61451 | 61452 => "token/Cookie 已过期，请重新登录".to_string(),
+        _ => "请检查登录凭证".to_string(),
+    }
+}
+
+/// 简单的 HTML 实体还原。
+fn unescape_html(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+fn random_delay(min_ms: u64, max_ms: u64) {
+    let ms = if max_ms > min_ms {
+        rand::thread_rng().gen_range(min_ms..=max_ms)
+    } else {
+        min_ms
+    };
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// 按时间范围分页拉取公众号文章列表（时间范围按发布时间，闭区间，单位秒）。
+/// `log` 用于向 GUI 汇报进度。
+#[allow(clippy::too_many_arguments)]
+pub fn list_articles(
+    client: &reqwest::blocking::Client,
+    token: &str,
+    fakeid: &str,
+    start_ts: i64,
+    end_ts: i64,
+    delay_min_ms: u64,
+    delay_max_ms: u64,
+    log: &dyn Fn(String),
+) -> Result<Vec<ArticleMeta>> {
+    let mut out = Vec::new();
+    let mut begin: i64 = 0;
+    let mut page = 0usize;
+    let mut freq_retries = 0usize;
+    let page_size = 5i64;
+
+    loop {
+        if page >= 240 {
+            log("已达翻页上限（1200 篇），停止拉取".to_string());
+            break;
+        }
+        let text = client
+            .get("https://mp.weixin.qq.com/cgi-bin/appmsg")
+            .query(&[
+                ("action", "list_ex".to_string()),
+                ("begin", begin.to_string()),
+                ("count", page_size.to_string()),
+                ("fakeid", fakeid.to_string()),
+                ("type", "9".to_string()),
+                ("query", String::new()),
+                ("token", token.to_string()),
+                ("lang", "zh_CN".to_string()),
+                ("f", "json".to_string()),
+                ("ajax", "1".to_string()),
+            ])
+            .send()
+            .context("请求文章列表接口失败")?
+            .text()
+            .context("读取文章列表响应失败")?;
+        let v: Value = serde_json::from_str(&text)
+            .with_context(|| format!("文章列表响应解析失败：{}", &text[..text.len().min(200)]))?;
+
+        if let Some((ret, msg)) = base_resp_err(&v) {
+            if ret == 200013 || ret == 200002 {
+                freq_retries += 1;
+                if freq_retries > 3 {
+                    bail!("平台限频次数过多，请稍后再试（已获取 {} 篇）", out.len());
+                }
+                log(format!("平台限频，第 {freq_retries} 次退避，等待 60 秒后重试…"));
+                std::thread::sleep(Duration::from_secs(60));
+                page -= 1; // 重试本页
+                continue;
+            }
+            if ret != 0 {
+                bail!("拉取文章列表失败：ret={ret}，err={msg}（{}）", frequ_hint(ret));
+            }
+        }
+        freq_retries = 0;
+        page += 1;
+
+        let empty = Vec::new();
+        let items = v["app_msg_list"].as_array().unwrap_or(&empty);
+        if items.is_empty() {
+            if begin == 0 {
+                log("该公众号没有文章，或时间范围内没有文章".to_string());
+            }
+            break;
+        }
+
+        let mut reached_oldest = false;
+        for it in items {
+            let ts = it["create_time"].as_i64().unwrap_or(0);
+            if ts < start_ts {
+                reached_oldest = true;
+                break;
+            }
+            if ts > end_ts {
+                continue; // 比范围结束时间新，跳过但继续翻页
+            }
+            let title = it["title"].as_str().unwrap_or("").to_string();
+            let link = unescape_html(it["link"].as_str().unwrap_or(""));
+            if !link.is_empty() {
+                out.push(ArticleMeta {
+                    title,
+                    link,
+                    create_time: ts,
+                });
+            }
+        }
+        log(format!(
+            "第 {page} 页：范围内已获取 {} 篇（翻页中…）",
+            out.len()
+        ));
+
+        if reached_oldest || (items.len() as i64) < page_size {
+            break;
+        }
+        begin += page_size;
+        random_delay(delay_min_ms, delay_max_ms);
+    }
+
+    Ok(out)
+}
