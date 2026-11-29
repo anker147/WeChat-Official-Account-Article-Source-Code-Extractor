@@ -400,17 +400,20 @@ impl App {
                         )
                         .clicked()
                     {
+                        // 弹窗保持打开并显示下载进度，完成后软件自动退出并静默安装
                         self.start_update_download(info);
-                        self.update_dialog_open = false;
                     }
-                    if ui.button("稍后再说").clicked() {
+                    if ui
+                        .add_enabled(!self.update_downloading, egui::Button::new("稍后再说"))
+                        .clicked()
+                    {
                         self.update_dialog_open = false;
                     }
                 });
                 if self.update_downloading {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("正在下载安装包…完成后软件自动退出并安装");
+                        ui.label("正在下载安装包…（下载完成后软件自动退出并安装，稍后重新打开即可）");
                     });
                 }
             });
