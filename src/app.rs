@@ -160,7 +160,7 @@ impl App {
             self.log(format!("文件不存在：{path}"));
             return;
         }
-        match shell_open(path) {
+        match crate::update::shell_execute(path, "") {
             Ok(()) => self.log(format!("已打开：{path}")),
             Err(e) => self.log(format!("打开失败：{e}")),
         }
@@ -1179,41 +1179,6 @@ impl App {
             ui.add_space(4.0);
             ui.colored_label(egui::Color32::from_rgb(120, 220, 120), "✅ 当前凭证可用");
         }
-    }
-}
-
-/// Windows 标准打开方式：ShellExecuteW "open"，由系统调起默认关联程序。
-#[cfg(windows)]
-fn shell_open(path: &str) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    let file_w: Vec<u16> = std::ffi::OsStr::new(path)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    extern "system" {
-        fn ShellExecuteW(
-            hwnd: isize,
-            verb: *const u16,
-            file: *const u16,
-            params: *const u16,
-            dir: *const u16,
-            show: i32,
-        ) -> isize;
-    }
-    let result = unsafe {
-        ShellExecuteW(
-            0,
-            std::ptr::null(), // 默认动词 "open"
-            file_w.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1, // SW_SHOWNORMAL
-        )
-    };
-    if result as usize > 32 {
-        Ok(())
-    } else {
-        Err(format!("ShellExecute 返回码 {result}（无关联程序或路径无效）"))
     }
 }
 

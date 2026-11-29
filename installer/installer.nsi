@@ -17,11 +17,11 @@ InstallDir "$LOCALAPPDATA\Programs\WxArticleExtractor"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
-VIProductVersion "0.1.6.0"
+VIProductVersion "0.1.7.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APPNAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APPNAME} 安装程序"
-VIAddVersionKey /LANG=2052 "FileVersion" "0.1.6"
-VIAddVersionKey /LANG=2052 "ProductVersion" "0.1.6"
+VIAddVersionKey /LANG=2052 "FileVersion" "0.1.7"
+VIAddVersionKey /LANG=2052 "ProductVersion" "0.1.7"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "黑龙江外国语学院信息工程学院"
 
 ; 中文安装向导（MUI2）：目录选择/安装/卸载页与按钮全部为简体中文
@@ -97,6 +97,7 @@ SectionEnd
 Section "Uninstall"
   ; 仅删除本工具创建的文件与目录（config/history/logs 为本工具数据，一并清除，无残余）
   RMDir /r "$INSTDIR\logs"
+  RMDir /r "$INSTDIR\update"
   Delete "$INSTDIR\${EXENAME}"
   Delete "$INSTDIR\Uninstall.exe"
   Delete "$INSTDIR\README.md"

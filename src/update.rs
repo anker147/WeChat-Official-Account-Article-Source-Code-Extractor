@@ -122,23 +122,32 @@ fn download_routes(asset_url: &str) -> Vec<String> {
     v
 }
 
-/// 下载安装包到临时目录（多线路 + 每线路重试 + 实时进度回调）。
-/// `progress(downloaded_bytes, total_bytes, route_index)`。
+/// 下载安装包到 `安装目录\update\`（而非 %TEMP%，避免临时目录被执行策略拦截）。
+/// 多线路 + 每线路重试 + 实时进度回调 `progress(downloaded, total, route)`。
 /// 返回安装包本地路径。
 pub fn download_installer(
     info: &ReleaseInfo,
     install_dir: &std::path::Path,
     progress: &dyn Fn(u64, u64, usize),
 ) -> Result<PathBuf> {
-    let _ = install_dir;
     let client = reqwest::blocking::Client::builder()
         .user_agent(crate::net::DESKTOP_UA)
         .timeout(std::time::Duration::from_secs(300))
         .connect_timeout(std::time::Duration::from_secs(15))
         .build()
         .context("构建下载客户端失败")?;
+    let update_dir = install_dir.join("update");
+    std::fs::create_dir_all(&update_dir).context("创建更新目录失败")?;
+    // 清掉上次残留的安装包
+    if let Ok(entries) = std::fs::read_dir(&update_dir) {
+        for e in entries.flatten() {
+            if e.path().extension().map(|x| x == "exe").unwrap_or(false) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let path = update_dir.join(&info.asset_name);
     let routes = download_routes(&info.asset_url);
-    let path = std::env::temp_dir().join(&info.asset_name);
     let mut last_err = String::new();
     for (route_idx, url) in routes.iter().enumerate() {
         for attempt in 1..=2u32 {
@@ -192,27 +201,82 @@ fn try_download_once(
     Ok(())
 }
 
+/// Windows 标准打开方式：ShellExecuteW（等同双击），可带参数。
+#[cfg(windows)]
+pub fn shell_execute(file: &str, params: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    let file_w: Vec<u16> = std::ffi::OsStr::new(file)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let params_w: Vec<u16> = std::ffi::OsStr::new(params)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            verb: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    let result = unsafe {
+        ShellExecuteW(
+            0,
+            std::ptr::null(), // 默认动词 "open"
+            file_w.as_ptr(),
+            params_w.as_ptr(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if result as usize > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "ShellExecute 返回码 {}（无关联程序或被系统策略拦截）",
+            result
+        ))
+    }
+}
+
 /// 静默运行安装程序（NSIS /S：增量覆盖安装，不删除用户数据）。
 /// `install_dir` 通过 /D= 传给安装程序——升级时安装回原来的目录，
 /// 而不是落回默认路径。调用后主程序应退出。
+///
+/// 启动方式：优先 ShellExecuteW（系统标准方式，等同双击带参数），
+/// 失败时回退 CreateProcess 原样参数启动。
 pub fn run_installer_silent(path: &std::path::Path, install_dir: &std::path::Path) -> Result<()> {
-    let mut cmd = std::process::Command::new(path);
-    // /D= 必须是最后一个参数且不能被引号包裹（NSIS 语法），
-    // Rust 默认会给含空格的参数加引号，因此用 raw_arg 原样传递
+    // /D= 必须是最后一个参数且不能被引号包裹（NSIS 语法）
+    let params = format!("/S /D={}", install_dir.display());
     #[cfg(windows)]
     {
+        if shell_execute(&path.display().to_string(), &params).is_ok() {
+            return Ok(());
+        }
+        // 回退：CreateProcess 原样参数启动
+        let mut cmd = std::process::Command::new(path);
         use std::os::windows::process::CommandExt;
         cmd.raw_arg("/S");
         cmd.raw_arg(format!("/D={}", install_dir.display()));
         cmd.creation_flags(CREATE_NO_WINDOW);
+        return cmd
+            .spawn()
+            .map(|_| ())
+            .with_context(|| format!("启动安装程序失败：{}", path.display()));
     }
     #[cfg(not(windows))]
     {
-        cmd.arg("/S").arg(format!("/D={}", install_dir.display()));
+        std::process::Command::new(path)
+            .arg("/S")
+            .arg(format!("/D={}", install_dir.display()))
+            .spawn()
+            .map(|_| ())
+            .with_context(|| format!("启动安装程序失败：{}", path.display()))
     }
-    cmd.spawn()
-        .with_context(|| format!("启动安装程序失败：{}", path.display()))?;
-    Ok(())
 }
 
 #[cfg(test)]
