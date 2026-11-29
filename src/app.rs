@@ -75,6 +75,7 @@ pub struct App {
     // 软件更新 / 占用统计
     update_ui: UpdateUi,
     update_downloading: bool,
+    update_dialog_open: bool,
     usage_bytes: Option<u64>,
 
     // 日志
@@ -121,6 +122,7 @@ impl App {
             login_pending: false,
             update_ui: UpdateUi::Idle,
             update_downloading: false,
+            update_dialog_open: false,
             usage_bytes: None,
             logs: vec!["欢迎使用微信公众号推文源码提取工具。".to_string()],
         }
@@ -306,6 +308,9 @@ impl App {
                         "发现新版本 v{}（{}），可在【设置】页下载安装",
                         info.version, info.asset_name
                     ));
+                    // 弹窗询问是否更新（含更新公告）
+                    self.update_dialog_open = true;
+                    ctx.request_repaint();
                 }
                 Ok(None) => {
                     self.update_ui = UpdateUi::UpToDate;
@@ -326,6 +331,90 @@ impl App {
             }
         }
         ctx.request_repaint();
+    }
+
+    /// 启动更新下载（设置页与更新弹窗共用）。
+    fn start_update_download(&mut self, info: crate::update::ReleaseInfo) {
+        self.update_downloading = true;
+        let tx = self.tx();
+        let install_dir = crate::config::install_dir();
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<()> {
+                let client = crate::net::build_client()?;
+                let path = crate::update::download_installer(&client, &info)?;
+                crate::update::run_installer_silent(&path, &install_dir)
+            })();
+            match result {
+                Ok(()) => {
+                    let _ = tx.send(TaskEvent::Log(
+                        "安装程序已启动：软件即将退出，更新完成后请重新打开。".into(),
+                    ));
+                    let _ = tx.send(TaskEvent::UpdateInstallStarted);
+                }
+                Err(e) => {
+                    let _ = tx.send(TaskEvent::UpdateCheckDone(Err(format!(
+                        "下载或启动安装程序失败：{e:#}"
+                    ))));
+                }
+            }
+        });
+    }
+
+    /// 发现新版本时的居中弹窗：显示更新公告，询问是否更新。
+    fn ui_update_dialog(&mut self, ctx: &egui::Context) {
+        let info = match &self.update_ui {
+            UpdateUi::Available(i) => i.clone(),
+            _ => {
+                self.update_dialog_open = false;
+                return;
+            }
+        };
+        if !self.update_dialog_open {
+            return;
+        }
+        let mut open = self.update_dialog_open;
+        egui::Window::new(egui::RichText::new("🆕 发现新版本").strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "当前版本：v{}    最新版本：v{}",
+                    crate::update::current_version(),
+                    info.version
+                ));
+                ui.add_space(6.0);
+                ui.strong("更新公告：");
+                egui::ScrollArea::vertical()
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        ui.label(crate::app::clean_release_notes(&info.notes));
+                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.update_downloading,
+                            egui::Button::new(egui::RichText::new("立即更新").strong()),
+                        )
+                        .clicked()
+                    {
+                        self.start_update_download(info);
+                        self.update_dialog_open = false;
+                    }
+                    if ui.button("稍后再说").clicked() {
+                        self.update_dialog_open = false;
+                    }
+                });
+                if self.update_downloading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("正在下载安装包…完成后软件自动退出并安装");
+                    });
+                }
+            });
+        self.update_dialog_open = open;
     }
 
     fn apply_login(&mut self, res: anyhow::Result<LoginOutcome>) {
@@ -500,6 +589,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
+        self.ui_update_dialog(ctx);
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -984,29 +1074,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.update_downloading = true;
-                    let tx = self.tx();
-                    let install_dir = crate::config::install_dir();
-                    std::thread::spawn(move || {
-                        let result = (|| -> anyhow::Result<()> {
-                            let client = crate::net::build_client()?;
-                            let path = crate::update::download_installer(&client, &info)?;
-                            crate::update::run_installer_silent(&path, &install_dir)
-                        })();
-                        match result {
-                            Ok(()) => {
-                                let _ = tx.send(TaskEvent::Log(
-                                    "安装程序已启动：软件即将退出，更新完成后请重新打开。".into(),
-                                ));
-                                let _ = tx.send(TaskEvent::UpdateInstallStarted);
-                            }
-                            Err(e) => {
-                                let _ = tx.send(TaskEvent::UpdateCheckDone(Err(format!(
-                                    "下载或启动安装程序失败：{e:#}"
-                                ))));
-                            }
-                        }
-                    });
+                    self.start_update_download(info);
                 }
                 if self.update_downloading {
                     ui.label("正在下载安装包…（完成后软件会自动退出并静默安装，稍后请重新打开）");
@@ -1173,5 +1241,52 @@ fn human_size(n: u64) -> String {
         format!("{n} B")
     } else {
         format!("{v:.1} {}", units[i])
+    }
+}
+
+/// 把 Release 公告的 markdown 粗略清理成适合弹窗展示的纯文本
+/// （去掉标题井号、加粗星号、反引号，压缩连续空行）。
+pub fn clean_release_notes(md: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for raw in md.lines() {
+        let line = raw
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .replace("**", "")
+            .replace('`', "");
+        if line.is_empty() {
+            if out.last().map(|s| !s.is_empty()).unwrap_or(false) {
+                out.push(String::new());
+            }
+            continue;
+        }
+        out.push(line);
+    }
+    while out.last().map(|s| s.is_empty()).unwrap_or(false) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_release_notes_strips_markdown() {
+        let md = "# v0.1.3 更新\n\n- **新增**：更新弹窗\n- 修复`若干`问题\n";
+        let cleaned = clean_release_notes(md);
+        assert!(cleaned.contains("v0.1.3 更新"));
+        assert!(cleaned.contains("- 新增：更新弹窗"));
+        assert!(!cleaned.contains("**"));
+        assert!(!cleaned.contains('`'));
+    }
+
+    #[test]
+    fn clean_release_notes_collapses_blank_runs() {
+        let md = "第一行\n\n\n\n第二行";
+        let cleaned = clean_release_notes(md);
+        assert_eq!(cleaned, "第一行\n\n第二行");
     }
 }
