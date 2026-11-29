@@ -1,6 +1,6 @@
 [package]
 name = "wx-article-extractor"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "微信公众号推文正文源码提取工具（黑龙江外国语学院信息工程学院官网迁移用）"
 
@@ -16,6 +16,7 @@ reqwest = { version = "0.12", default-features = false, features = [
     "http2",
 ] }
 scraper = "0.20"
+ego-tree = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 encoding_rs = "0.8"
@@ -25,6 +26,10 @@ rand = "0.8"
 anyhow = "1"
 tao = "0.38"
 wry = "0.58"
+docx-rs = "0.4"
+md-5 = "0.10"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+base64 = "0.22"
 
 [profile.release]
 opt-level = 3

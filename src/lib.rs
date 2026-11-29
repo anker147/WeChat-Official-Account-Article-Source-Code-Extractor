@@ -10,9 +10,12 @@
 
 pub mod app;
 pub mod config;
+pub mod docx_export;
 pub mod extract;
 pub mod fsio;
+pub mod logger;
 pub mod login;
 pub mod net;
 pub mod platform;
 pub mod task;
+pub mod update;

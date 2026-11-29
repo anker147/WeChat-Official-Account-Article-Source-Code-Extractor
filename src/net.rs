@@ -68,6 +68,24 @@ pub fn get_text(client: &Client, url: &str) -> Result<String> {
     Err(last_err.unwrap_or_else(|| anyhow!("请求失败")))
 }
 
+/// GET 二进制内容（下载图片用），带一次自动重试。
+pub fn get_bytes(client: &Client, url: &str) -> Result<Vec<u8>> {
+    let mut last_err = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        match client.get(url).send().and_then(|r| r.error_for_status()) {
+            Ok(resp) => match resp.bytes() {
+                Ok(b) => return Ok(b.to_vec()),
+                Err(e) => last_err = Some(anyhow!("读取响应失败：{e}")),
+            },
+            Err(e) => last_err = Some(anyhow!("请求失败：{e}")),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("请求失败")))
+}
+
 /// GET 文本但不跟随重定向（用于从 Location 提取 token）。
 pub fn get_no_redirect(client: &Client, url: &str) -> Result<reqwest::blocking::Response> {
     client.get(url).send().context("请求失败")

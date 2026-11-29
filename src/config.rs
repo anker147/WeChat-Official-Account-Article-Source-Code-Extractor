@@ -34,6 +34,7 @@ impl OutputEncoding {
 
 /// 提取规则。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExtractRules {
     /// 起始关键词：正文从含该文本的元素开始保留。留空则自动跳过开头无文本的前标配。
     pub start_keyword: String,
@@ -43,6 +44,9 @@ pub struct ExtractRules {
     pub end_keywords: Vec<String>,
     /// 是否剔除 iframe（视频/投票等内嵌组件）。默认保留视频。
     pub drop_iframes: bool,
+    /// 图片宽度上限（px），写入 img 的 max-width。0 = 不限制。
+    /// 轮播/多图组合结构（flex 多图行、横向滚动容器、swiper 等）内的图片不限制。
+    pub img_max_width_px: u32,
 }
 
 impl Default for ExtractRules {
@@ -55,6 +59,7 @@ impl Default for ExtractRules {
                 "往期精彩回顾".to_string(),
             ],
             drop_iframes: false,
+            img_max_width_px: 500,
         }
     }
 }
@@ -65,6 +70,8 @@ impl Default for ExtractRules {
 pub struct Config {
     /// 输出目录
     pub output_dir: String,
+    /// 导出模式：false = 源码模式（HTML 源码 txt），true = 文档模式（Word 文档）
+    pub doc_mode: bool,
     pub rules: ExtractRules,
     pub encoding: OutputEncoding,
     /// 平台接口翻页请求间隔下限/上限（毫秒）
@@ -83,6 +90,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             output_dir: default_output_dir(),
+            doc_mode: false,
             rules: ExtractRules::default(),
             encoding: OutputEncoding::Utf8,
             list_delay_min_ms: 3000,
@@ -105,12 +113,40 @@ fn dirs_desktop() -> Option<String> {
     Some(format!("{profile}\\Desktop"))
 }
 
+/// 应用安装/运行目录（exe 所在目录）。
+/// 配置、提取记录、日志全部存放在这里：卸载 = 删除安装目录，零残余、零注册表。
+pub fn install_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 把旧版本存放在 %APPDATA%\wx_article_extractor 的配置/历史迁移到安装目录，
+/// 迁移后删除旧目录（避免残余）。
+pub fn migrate_legacy_data() {
+    let Ok(appdata) = std::env::var("APPDATA") else {
+        return;
+    };
+    let old = PathBuf::from(&appdata).join("wx_article_extractor");
+    if !old.exists() {
+        return;
+    }
+    let dir = install_dir();
+    for name in ["config.json", "history.json"] {
+        let src = old.join(name);
+        let dst = dir.join(name);
+        if src.exists() && !dst.exists() {
+            let _ = std::fs::rename(&src, &dst)
+                .or_else(|_| std::fs::copy(&src, &dst).map(|_| ()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&old);
+}
+
 impl Config {
     fn config_path() -> PathBuf {
-        let base = std::env::var("APPDATA")
-            .map(|v| PathBuf::from(v).join("wx_article_extractor"))
-            .unwrap_or_else(|_| PathBuf::from("."));
-        base.join("config.json")
+        install_dir().join("config.json")
     }
 
     pub fn load() -> Config {

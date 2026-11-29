@@ -91,6 +91,9 @@ const ARTIFACT_TEXTS: [&str; 3] = [
     "达到SVG层和布局内容的完美对齐",
 ];
 
+/// 含占位文案的元素，去掉占位文案后剩余非空白字符少于此数，视为纯装饰块整体剔除。
+const ARTIFACT_BLOCK_MIN_CHARS: usize = 5;
+
 /// style 中声明了不可见，整个子树剔除。
 fn is_hidden_by_style(attrs: &[(String, String)]) -> bool {
     for (k, v) in attrs {
@@ -100,6 +103,48 @@ fn is_hidden_by_style(attrs: &[(String, String)]) -> bool {
         }
     }
     false
+}
+
+/// style 中 height 恰为 0（SVG 交互装饰块的标志；要求 height 前是行首/分号/空白，
+/// 排除 min-height/max-height）。
+fn is_zero_height_style(attrs: &[(String, String)]) -> bool {
+    for (k, v) in attrs {
+        if k.eq_ignore_ascii_case("style") {
+            let re = Regex::new(r"(?i)(?:^|[;\s])height\s*:\s*0(?:px)?\s*[;!}]").unwrap();
+            return re.is_match(v);
+        }
+    }
+    false
+}
+
+/// 子树中是否含有 svg 元素（用于识别 SVG 交互装饰块）。
+fn has_descendant_svg(el: &ElementRef<'_>) -> bool {
+    let mut stack: Vec<ego_tree::NodeRef<'_, Node>> = el.children().collect();
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            Node::Element(e) => {
+                if e.name().eq_ignore_ascii_case("svg") {
+                    return true;
+                }
+                for c in node.children() {
+                    stack.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 元素子树是否“仅含编辑器占位文案”：必须确实含占位文案，且去掉占位文案后
+/// 几乎没有其他实质字符（防止把含占位文案+正文的容器误删）。
+fn is_artifact_only_block(el: &ElementRef<'_>) -> bool {
+    let text: String = el.text().collect();
+    if !ARTIFACT_TEXTS.iter().any(|kw| text.contains(kw)) {
+        return false;
+    }
+    let residual = ARTIFACT_TEXTS.iter().fold(text, |t, kw| t.replace(kw, ""));
+    residual.chars().filter(|c| !c.is_whitespace()).count() < ARTIFACT_BLOCK_MIN_CHARS
 }
 
 /// 元素是否携带可见媒体（图片/视频/音频/内嵌组件）。
@@ -239,6 +284,20 @@ fn build_node(arena: &mut Arena, parent: usize, el: ElementRef<'_>, drop_iframes
 
     if should_drop_subtree(&name, &attrs, drop_iframes) || is_hidden_by_style(&attrs) {
         return; // 连同子树整体丢弃
+    }
+    // SVG 交互装饰块：height:0 隐藏容器 + svg 图层，正文不会放在 height:0 里。
+    // 但自身带 border/background 的除外——那是 CSS 细线分隔线的画法（svg 只是占位）。
+    let own_style = attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("style"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    if is_zero_height_style(&attrs) && has_descendant_svg(&el) && !style_paints_visual(own_style) {
+        return;
+    }
+    // 仅含编辑器占位文案的装饰块（不含实质正文）整体剔除
+    if is_artifact_only_block(&el) {
+        return;
     }
     normalize_attrs(&mut attrs);
 
@@ -510,6 +569,166 @@ fn serialize_at(
     }
 }
 
+// ---------------- 图片宽度限制 ----------------
+
+/// 容器子树中的 img 元素数量。
+fn count_imgs(arena: &Arena, idx: usize) -> usize {
+    let mut count = 0usize;
+    let mut stack: Vec<usize> = arena.nodes[idx].children.clone();
+    while let Some(c) = stack.pop() {
+        match &arena.nodes[c].kind {
+            NodeKind::Element { name, .. } => {
+                if name == "img" {
+                    count += 1;
+                }
+                stack.extend(arena.nodes[c].children.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+/// 判断某祖先容器是否为“多图组合布局”（轮播 / 横向滚动条 / flex 多图行 / nowrap 多图条）。
+/// 注意：很多微信模板把整篇正文包在一个大 flex 容器里（内部只有一个 width:100% 的
+/// 单列子块），那不是多图组合——因此 flex 的判定要求“直接子元素中 ≥2 个含图”，
+/// 即图片真的被这个 flex 容器排成了一行。
+fn is_grouped_img_ancestor(
+    arena: &Arena,
+    idx: usize,
+    class: &str,
+    style: &str,
+) -> bool {
+    // 轮播组件类名（swiper/carousel 等）优先：不论图数一律视为组合布局
+    let cl = class.to_lowercase();
+    if cl.contains("swiper") || cl.contains("carousel") || cl.contains("lunbo") {
+        return true;
+    }
+    let imgs_subtree = count_imgs(arena, idx);
+    if imgs_subtree < 2 {
+        return false;
+    }
+    let s = style.to_lowercase();
+    let re_flex = Regex::new(r"display\s*:\s*(?:inline-)?flex").unwrap();
+    let re_flex_col = Regex::new(r"flex-direction\s*:\s*column|flex-flow\s*:[^;]*column").unwrap();
+    let re_nowrap = Regex::new(r"white-space\s*:\s*nowrap").unwrap();
+    let re_overflow = Regex::new(
+        r"overflow-x\s*:\s*(?:auto|scroll)|(?:^|[;\s{])overflow\s*:\s*(?:auto|scroll)",
+    )
+    .unwrap();
+    // 横向滚动容器 / nowrap 多图条：子树含多图即视为组合
+    if re_overflow.is_match(&s) || re_nowrap.is_match(&s) {
+        return true;
+    }
+    // flex：仅当多个直接子元素各含图片（图片确实被排成一行）才算组合；
+    // 纵向 column 是普通竖排，不算
+    if re_flex.is_match(&s) && !re_flex_col.is_match(&s) {
+        let direct = arena.nodes[idx]
+            .children
+            .iter()
+            .filter(|&&c| count_imgs(arena, c) >= 1)
+            .count();
+        if direct >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+/// img 的祖先链上是否存在多图组合容器（或 swiper/carousel 类组件）。
+fn has_grouped_img_ancestor(arena: &Arena, idx: usize) -> bool {
+    let mut cur = parent_of(arena, idx);
+    while let Some(a) = cur {
+        if a == 0 {
+            break;
+        }
+        if let NodeKind::Element { attrs, .. } = &arena.nodes[a].kind {
+            let class = attrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("class"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            let style = attrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("style"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            if is_grouped_img_ancestor(arena, a, class, style) {
+                return true;
+            }
+        }
+        cur = parent_of(arena, a);
+    }
+    false
+}
+
+/// 元素自身 style 是否带 border/background（即它自己会“画出”可见线条/色块）。
+/// 用于豁免 CSS 分隔线：height:0 + border 的容器是细线画法，不是 SVG 交互块。
+fn style_paints_visual(style: &str) -> bool {
+    let re = Regex::new(
+        r"(?i)background(-color|-image)?\s*:|border(-(top|bottom|left|right))?\s*:",
+    )
+    .unwrap();
+    re.is_match(style)
+}
+
+/// img 是否为细线/垫片类装饰图（style 中声明了极小的固定高度）。
+fn is_thin_spacer_img(style: &str) -> bool {
+    let re = Regex::new(r"(?i)(?:^|[;\s])height\s*:\s*([0-9.]+)px").unwrap();
+    let thin = re.captures_iter(style).any(|c| {
+        c[1].parse::<f64>().map(|h| h <= 3.0).unwrap_or(false)
+    });
+    thin
+}
+
+/// 给 img 的 style 追加宽度上限与居中（只追加、不改写原有 css 声明；
+/// CSS 级联中靠后的声明生效，原有样式保持原样）。
+fn add_width_limit(attrs: &mut Vec<(String, String)>, px: u32) {
+    let decl = format!("max-width: {px}px !important;margin: 0 auto;");
+    match attrs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("style")) {
+        Some((_, v)) => {
+            let mut s = v.trim_end().to_string();
+            if !s.is_empty() && !s.ends_with(';') {
+                s.push(';');
+            }
+            s.push_str(&decl);
+            *v = s;
+        }
+        None => attrs.push(("style".to_string(), decl)),
+    }
+}
+
+/// 为不在多图组合结构中的 img 加宽度上限。
+fn apply_img_width_limit(arena: &mut Arena, px: u32) {
+    for idx in 1..arena.nodes.len() {
+        let grouped = {
+            let arena_ref = &*arena;
+            let is_img = matches!(&arena_ref.nodes[idx].kind,
+                NodeKind::Element { name, .. } if name == "img");
+            if is_img {
+                has_grouped_img_ancestor(arena_ref, idx)
+            } else {
+                false
+            }
+        };
+        if !grouped {
+            if let NodeKind::Element { name, attrs } = &mut arena.nodes[idx].kind {
+                if name == "img" {
+                    // 细线/垫片类装饰图（极小固定高度）不加限制，避免分隔线被缩短
+                    let thin = attrs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("style"))
+                        .map(|(_, v)| is_thin_spacer_img(v))
+                        .unwrap_or(false);
+                    if !thin {
+                        add_width_limit(attrs, px);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------------- 主流程 ----------------
 
 /// 从文章页 HTML 中提取正文。
@@ -553,7 +772,11 @@ pub fn extract_from_html(html: &str, rules: &ExtractRules) -> Result<Extracted> 
             )
         })?;
 
-    let arena = build_arena(content_el, rules.drop_iframes);
+    let mut arena = build_arena(content_el, rules.drop_iframes);
+    // 图片宽度上限（0 = 不限制）；轮播/多图组合结构内的图片不限制
+    if rules.img_max_width_px > 0 {
+        apply_img_width_limit(&mut arena, rules.img_max_width_px);
+    }
     // content 元素是 arena 的节点 1（#root 的唯一子节点）
     let content_idx = 1usize;
 

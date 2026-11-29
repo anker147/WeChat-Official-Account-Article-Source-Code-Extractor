@@ -14,7 +14,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TaskStatus {
     Pending,
     Fetching,
@@ -35,13 +35,16 @@ impl TaskStatus {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TaskItem {
     pub url: String,
     pub title: Option<String>,
     pub status: TaskStatus,
     pub path: Option<String>,
     pub error: Option<String>,
+    /// 提取完成时间（本地时间 "yyyy-MM-dd HH:mm:ss"）
+    #[serde(default)]
+    pub finished_at: Option<String>,
 }
 
 impl TaskItem {
@@ -52,8 +55,51 @@ impl TaskItem {
             status: TaskStatus::Pending,
             path: None,
             error: None,
+            finished_at: None,
         }
     }
+}
+
+// ---------------- 历史记录持久化 ----------------
+
+/// 历史记录最多保留条数。
+pub const HISTORY_MAX: usize = 500;
+
+fn history_path() -> std::path::PathBuf {
+    crate::config::install_dir().join("history.json")
+}
+
+pub fn load_history() -> Vec<TaskItem> {
+    load_history_from(&history_path())
+}
+
+pub fn load_history_from(path: &std::path::Path) -> Vec<TaskItem> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str::<Vec<TaskItem>>(&text).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn save_history(items: &[TaskItem]) -> anyhow::Result<()> {
+    save_history_to(&history_path(), items)
+}
+
+pub fn save_history_to(path: &std::path::Path, items: &[TaskItem]) -> anyhow::Result<()> {
+    // 只保留最近 HISTORY_MAX 条
+    let keep = if items.len() > HISTORY_MAX {
+        &items[items.len() - HISTORY_MAX..]
+    } else {
+        items
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(keep)?)?;
+    Ok(())
+}
+
+fn now_string() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 /// 发往 GUI 的事件。
@@ -70,6 +116,10 @@ pub enum TaskEvent {
     ItemUpdate { index: usize, item: TaskItem },
     Progress { done: usize, failed: usize, total: usize },
     Finished { cancelled: bool },
+    /// 更新检查结果：Ok(Some(info))=有新版本；Ok(None)=已是最新
+    UpdateCheckDone(std::result::Result<Option<crate::update::ReleaseInfo>, String>),
+    /// 静默安装程序已启动，GUI 应保存数据并退出
+    UpdateInstallStarted,
 }
 
 /// 一次批量提取任务的参数快照。
@@ -77,6 +127,8 @@ pub struct ExtractJob {
     pub rules: ExtractRules,
     pub output_dir: PathBuf,
     pub encoding: OutputEncoding,
+    /// 文档模式：导出 Word 文档（内嵌图片），而非源码 txt
+    pub doc_mode: bool,
     pub delay_min_ms: u64,
     pub delay_max_ms: u64,
 }
@@ -87,6 +139,7 @@ impl ExtractJob {
             rules: cfg.rules.clone(),
             output_dir: PathBuf::from(&cfg.output_dir),
             encoding: cfg.encoding,
+            doc_mode: cfg.doc_mode,
             delay_min_ms: cfg.extract_delay_min_ms,
             delay_max_ms: cfg.extract_delay_max_ms,
         }
@@ -103,18 +156,20 @@ fn random_delay(min_ms: u64, max_ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
-/// 启动批量提取工作线程。返回取消句柄。
+/// 启动提取工作线程（单篇与批量共用）。
+/// `items` 为 (全局任务索引, 链接) 对，GUI 侧据此更新共享的任务列表。
+/// 返回取消句柄。
 pub fn spawn_extract(
-    urls: Vec<String>,
+    items: Vec<(usize, String)>,
     job: ExtractJob,
     tx: Sender<TaskEvent>,
 ) -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel2 = cancel.clone();
     std::thread::spawn(move || {
-        let total = urls.len();
+        let total = items.len();
         let (mut done, mut failed) = (0usize, 0usize);
-        let _ = tx.send(TaskEvent::Log(format!("开始批量提取，共 {total} 篇")));
+        let _ = tx.send(TaskEvent::Log(format!("开始提取，共 {total} 篇")));
         let client = match crate::net::build_client() {
             Ok(c) => c,
             Err(e) => {
@@ -124,30 +179,51 @@ pub fn spawn_extract(
             }
         };
 
-        for (i, url) in urls.into_iter().enumerate() {
+        for (i, (task_idx, url)) in items.into_iter().enumerate() {
             if cancel2.load(std::sync::atomic::Ordering::Relaxed) {
                 let _ = tx.send(TaskEvent::Finished { cancelled: true });
                 return;
             }
             let _ = tx.send(TaskEvent::ItemUpdate {
-                index: i,
+                index: task_idx,
                 item: TaskItem {
                     url: url.clone(),
                     title: None,
                     status: TaskStatus::Fetching,
                     path: None,
                     error: None,
+                    finished_at: None,
                 },
             });
 
             let result = extract::fetch_and_extract(&client, &url, &job.rules);
             let item = match result {
-                Ok(extracted) => match fsio::write_article_txt(
-                    &job.output_dir,
-                    &extracted.title,
-                    &extracted.content_html,
-                    job.encoding,
-                ) {
+                Ok(extracted) => {
+                    let save_result = if job.doc_mode {
+                        crate::docx_export::export_docx(
+                            &client,
+                            &extracted.title,
+                            &extracted.content_html,
+                            &job.output_dir,
+                            job.rules.img_max_width_px,
+                        )
+                        .map(|(path, skipped)| {
+                            if skipped > 0 {
+                                let _ = tx.send(TaskEvent::Log(format!(
+                                    "    ↳ 有 {skipped} 张图片无法获取（下载失败或微信防盗链占位图），未嵌入文档"
+                                )));
+                            }
+                            path
+                        })
+                    } else {
+                        fsio::write_article_txt(
+                            &job.output_dir,
+                            &extracted.title,
+                            &extracted.content_html,
+                            job.encoding,
+                        )
+                    };
+                    match save_result {
                     Ok(path) => {
                         done += 1;
                         let _ = tx.send(TaskEvent::Log(format!(
@@ -162,6 +238,7 @@ pub fn spawn_extract(
                             status: TaskStatus::Done,
                             path: Some(path.display().to_string()),
                             error: None,
+                            finished_at: Some(now_string()),
                         }
                     }
                     Err(e) => {
@@ -178,10 +255,12 @@ pub fn spawn_extract(
                             status: TaskStatus::Failed,
                             path: None,
                             error: Some(format!("{e:#}")),
+                            finished_at: Some(now_string()),
                         }
                     }
-                },
-                Err(e) => {
+                }
+            }
+            Err(e) => {
                     failed += 1;
                     let _ = tx.send(TaskEvent::Log(format!(
                         "[{}/{}] ❌ 提取失败（{url}）：{e:#}",
@@ -194,10 +273,11 @@ pub fn spawn_extract(
                         status: TaskStatus::Failed,
                         path: None,
                         error: Some(format!("{e:#}")),
+                        finished_at: Some(now_string()),
                     }
                 }
             };
-            let _ = tx.send(TaskEvent::ItemUpdate { index: i, item });
+            let _ = tx.send(TaskEvent::ItemUpdate { index: task_idx, item });
             let _ = tx.send(TaskEvent::Progress { done, failed, total });
 
             if i + 1 < total {
@@ -205,7 +285,7 @@ pub fn spawn_extract(
             }
         }
         let _ = tx.send(TaskEvent::Log(format!(
-            "批量提取结束：成功 {done} 篇，失败 {failed} 篇"
+            "提取结束：成功 {done} 篇，失败 {failed} 篇"
         )));
         let _ = tx.send(TaskEvent::Finished { cancelled: false });
     });
@@ -285,4 +365,45 @@ pub fn spawn_list_articles(cookie: String, token: String, fakeid: String, start:
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_round_trip() {
+        let path = std::env::temp_dir().join(format!("wx_hist_rt_{}.json", std::process::id()));
+        let items = vec![
+            TaskItem {
+                url: "https://mp.weixin.qq.com/s/1".to_string(),
+                title: Some("测试标题".to_string()),
+                status: TaskStatus::Done,
+                path: Some(r"C:out测试标题.txt".to_string()),
+                error: None,
+                finished_at: Some("2026-11-29 12:00:00".to_string()),
+            },
+            TaskItem::new("https://mp.weixin.qq.com/s/2"),
+        ];
+        save_history_to(&path, &items).unwrap();
+        let loaded = load_history_from(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].status, TaskStatus::Done);
+        assert_eq!(loaded[0].finished_at.as_deref(), Some("2026-11-29 12:00:00"));
+        assert_eq!(loaded[1].status, TaskStatus::Pending);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn history_capped_to_max() {
+        let path = std::env::temp_dir().join(format!("wx_hist_cap_{}.json", std::process::id()));
+        let items: Vec<TaskItem> = (0..600)
+            .map(|i| TaskItem::new(&format!("https://mp.weixin.qq.com/s/{i}")))
+            .collect();
+        save_history_to(&path, &items).unwrap();
+        let loaded = load_history_from(&path);
+        assert_eq!(loaded.len(), HISTORY_MAX);
+        assert_eq!(loaded[0].url, format!("https://mp.weixin.qq.com/s/{}", 600 - HISTORY_MAX));
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -1,13 +1,18 @@
-//! 内嵌登录窗口（tao + wry / WebView2）：打开 mp.weixin.qq.com 登录页，
-//! 登录成功后自动抓取 Cookie（含 httpOnly）与 token，通过 channel 回传 GUI。
+//! 登录凭证抓取：在**独立子进程**中打开 mp.weixin.qq.com 登录窗口（tao + wry / WebView2）。
+//!
+//! 为什么用独立进程：GUI 主程序（eframe/winit）与 tao 事件循环共存于同一进程时，
+//! 两套窗口/消息循环会在原生层相互干扰导致闪退。改为同一 exe 以 `--login-window`
+//! 参数启动子进程承载登录窗口，登录成功后把 Cookie/token 以 JSON 打到 stdout，
+//! 由主进程读取——进程级隔离，子进程崩溃也不影响主程序。
 
 use anyhow::{anyhow, Result};
+use serde_json::json;
+use std::io::Write;
 use std::sync::mpsc::Sender;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::run_return::EventLoopExtRunReturn;
-use tao::platform::windows::EventLoopBuilderExtWindows;
 use tao::window::WindowBuilder;
 use wry::WebViewBuilder;
 
@@ -19,18 +24,83 @@ pub struct LoginOutcome {
     pub token: String,
 }
 
-/// 在独立线程中打开登录窗口。结果通过 `result_tx` 回传（成功或失败各一次）。
-pub fn open_login_window(result_tx: Sender<Result<LoginOutcome>>) {
+/// 子进程入口：`--login-window` 参数调用。
+/// 打开登录窗口 → 轮询登录态 → 结果以单行 JSON 输出到 stdout。
+pub fn run_login_window_standalone() {
+    let result = run_login_window();
+    let payload = match result {
+        Ok(outcome) => json!({
+            "cookie": outcome.cookie,
+            "token": outcome.token,
+        }),
+        Err(e) => json!({ "error": format!("{e:#}") }),
+    };
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(stdout, "{payload}");
+    let _ = stdout.flush();
+}
+
+/// 主进程入口：启动登录子进程，在后台线程读取其 stdout 并把结果回传 GUI。
+pub fn spawn_login_process(result_tx: Sender<Result<LoginOutcome>>) {
     std::thread::spawn(move || {
-        let outcome = run_login_window();
-        let _ = result_tx.send(outcome);
+        let result = run_login_child();
+        let _ = result_tx.send(result);
     });
 }
 
+fn run_login_child() -> Result<LoginOutcome> {
+    let exe = std::env::current_exe().map_err(|e| anyhow!("无法定位程序自身：{e}"))?;
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--login-window")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW：避免子进程弹出控制台窗口
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| anyhow!("启动登录窗口失败：{e}"))?;
+
+    let mut output = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        use std::io::Read;
+        let _ = stdout.read_to_string(&mut output);
+    }
+    let _ = child.wait();
+    parse_login_output(&output)
+}
+
+/// 解析子进程 stdout 中的单行 JSON 结果。
+fn parse_login_output(output: &str) -> Result<LoginOutcome> {
+    for line in output.lines().rev() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Some(err) = v["error"].as_str() {
+                return Err(anyhow!("{err}"));
+            }
+            if let Some(cookie) = v["cookie"].as_str() {
+                let token = v["token"].as_str().unwrap_or("");
+                if !cookie.is_empty() {
+                    return Ok(LoginOutcome {
+                        cookie: cookie.to_string(),
+                        token: token.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Err(anyhow!("登录窗口已关闭，未完成登录，未获取到凭证"))
+}
+
 fn run_login_window() -> Result<LoginOutcome> {
-    let mut event_loop = EventLoopBuilder::<()>::new()
-        .with_any_thread(true)
-        .build();
+    let mut event_loop = EventLoopBuilder::<()>::new().build();
     let window = WindowBuilder::new()
         .with_title("微信公众号平台登录 —— 登录成功后本窗口自动关闭")
         .with_inner_size(LogicalSize::new(1100.0, 760.0))
@@ -113,4 +183,37 @@ fn poll_login(webview: &wry::WebView) -> Result<Option<LoginOutcome>> {
         cookie: cookie_str,
         token,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_success_output() {
+        let out = r#"{"cookie":"slave_sid=abc; slave_user=dev","token":"123456"}"#;
+        let r = parse_login_output(out).unwrap();
+        assert_eq!(r.cookie, "slave_sid=abc; slave_user=dev");
+        assert_eq!(r.token, "123456");
+    }
+
+    #[test]
+    fn parse_error_output() {
+        let out = r#"{"error":"登录窗口已关闭"}"#;
+        let r = parse_login_output(out);
+        assert!(r.is_err());
+        assert!(r.unwrap_err().to_string().contains("登录窗口已关闭"));
+    }
+
+    #[test]
+    fn parse_garbage_output() {
+        let r = parse_login_output("日志行\n另一行日志\n");
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn parse_empty_cookie_treated_as_failure() {
+        let out = r#"{"cookie":"","token":""}"#;
+        assert!(parse_login_output(out).is_err());
+    }
 }

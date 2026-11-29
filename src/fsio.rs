@@ -24,6 +24,19 @@ pub fn sanitize_filename(title: &str) -> String {
     s
 }
 
+/// 生成不重复的输出路径 `<目录>/<基础名>(N).<扩展名>`，自动创建目录。
+pub fn dedup_path(dir: &Path, base: &str, ext: &str) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("无法创建输出目录：{}", dir.display()))?;
+    let mut path = dir.join(format!("{base}.{ext}"));
+    let mut n = 2u32;
+    while path.exists() {
+        path = dir.join(format!("{base}({n}).{ext}"));
+        n += 1;
+    }
+    Ok(path)
+}
+
 /// 将内容写入 `<目录>/<标题>.txt`，重名时自动追加 `(2)`、`(3)`……
 /// 返回实际写入的文件路径。
 pub fn write_article_txt(
@@ -33,15 +46,7 @@ pub fn write_article_txt(
     encoding: OutputEncoding,
 ) -> anyhow::Result<PathBuf> {
     let base = sanitize_filename(title);
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("无法创建输出目录：{}", dir.display()))?;
-
-    let mut path = dir.join(format!("{base}.txt"));
-    let mut n = 2u32;
-    while path.exists() {
-        path = dir.join(format!("{base}({n}).txt"));
-        n += 1;
-    }
+    let path = dedup_path(dir, &base, "txt")?;
 
     let bytes: Vec<u8> = match encoding {
         OutputEncoding::Utf8 => content.as_bytes().to_vec(),

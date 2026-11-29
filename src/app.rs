@@ -23,6 +23,16 @@ enum BatchMode {
     Links,
 }
 
+/// 设置页"软件更新"的界面状态。
+#[derive(Clone)]
+enum UpdateUi {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(crate::update::ReleaseInfo),
+    Failed(String),
+}
+
 pub struct App {
     cfg: Config,
     tab: Tab,
@@ -31,6 +41,7 @@ pub struct App {
     // 单篇
     single_url: String,
     single_msg: Option<String>,
+    single_task_index: Option<usize>,
 
     // 批量（平台模式）
     account_query: String,
@@ -42,8 +53,10 @@ pub struct App {
     // 批量（链接模式）
     links_text: String,
 
-    // 任务
+    // 任务（单篇/批量共用的提取记录，持久化于 history.json）
     tasks: Vec<TaskItem>,
+    /// 当前运行涉及的任务索引（用于取消时标记状态）
+    active_run: Option<Vec<usize>>,
     progress_done: usize,
     progress_failed: usize,
     busy: bool,
@@ -59,27 +72,43 @@ pub struct App {
     login_rx: Option<Receiver<anyhow::Result<LoginOutcome>>>,
     login_pending: bool,
 
+    // 软件更新 / 占用统计
+    update_ui: UpdateUi,
+    update_downloading: bool,
+    usage_bytes: Option<u64>,
+
     // 日志
     logs: Vec<String>,
 }
 
 impl App {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        crate::config::migrate_legacy_data();
         let cfg = Config::load();
         let (tx, rx) = channel();
+        // 启动时静默检查更新（有新版本时写日志提醒）
+        {
+            let tx2 = tx.clone();
+            std::thread::spawn(move || {
+                let result = check_for_updates();
+                let _ = tx2.send(TaskEvent::UpdateCheckDone(result));
+            });
+        }
         App {
             cfg,
             tab: Tab::Single,
             batch_mode: BatchMode::Platform,
             single_url: String::new(),
             single_msg: None,
+            single_task_index: None,
             account_query: String::new(),
             search_results: Vec::new(),
             selected_biz: None,
             start_date_s: String::new(),
             end_date_s: String::new(),
             links_text: String::new(),
-            tasks: Vec::new(),
+            tasks: crate::task::load_history(),
+            active_run: None,
             progress_done: 0,
             progress_failed: 0,
             busy: false,
@@ -90,12 +119,18 @@ impl App {
             events_rx: Some(rx),
             login_rx: None,
             login_pending: false,
+            update_ui: UpdateUi::Idle,
+            update_downloading: false,
+            usage_bytes: None,
             logs: vec!["欢迎使用微信公众号推文源码提取工具。".to_string()],
         }
     }
 
     fn log(&mut self, msg: impl Into<String>) {
-        self.logs.push(msg.into());
+        let msg = msg.into();
+        // 同步写入安装目录下的文件日志（logs/app.log，带滚动上限，不无限膨胀）
+        crate::logger::write_log_line(&msg);
+        self.logs.push(msg);
         if self.logs.len() > 500 {
             let drop = self.logs.len() - 500;
             self.logs.drain(0..drop);
@@ -108,8 +143,35 @@ impl App {
         }
     }
 
+    /// 把当前提取记录写入 history.json。
+    fn persist_history(&mut self) {
+        if let Err(e) = crate::task::save_history(&self.tasks) {
+            self.log(format!("保存提取记录失败：{e:#}"));
+        }
+    }
+
+    /// 用系统默认应用打开文件（ShellExecuteW "open" 动词，标准方式，无黑框）。
+    fn open_with_default_app(&mut self, path: &str) {
+        if !std::path::Path::new(path).exists() {
+            self.log(format!("文件不存在：{path}"));
+            return;
+        }
+        match shell_open(path) {
+            Ok(()) => self.log(format!("已打开：{path}")),
+            Err(e) => self.log(format!("打开失败：{e}")),
+        }
+    }
+
     fn tx(&self) -> Sender<TaskEvent> {
         self.events_tx.clone().expect("events_tx")
+    }
+
+    /// 静默安装已启动：保存数据后关闭软件（安装程序随后覆盖文件）。
+    fn close_for_update(&mut self, ctx: &egui::Context) {
+        self.save_cfg();
+        self.persist_history();
+        crate::logger::write_log_line("更新安装程序已启动，软件退出。");
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     // ---------- 事件轮询 ----------
@@ -165,19 +227,21 @@ impl App {
                 if list.is_empty() {
                     return;
                 }
-                let mut tasks = Vec::new();
-                let mut urls = Vec::new();
+                let mut pairs = Vec::new();
+                let mut indices = Vec::new();
                 for a in &list {
                     let mut t = TaskItem::new(&a.link);
                     t.title = Some(a.title.clone());
-                    tasks.push(t);
-                    urls.push(a.link.clone());
+                    self.tasks.push(t);
+                    let idx = self.tasks.len() - 1;
+                    indices.push(idx);
+                    pairs.push((idx, a.link.clone()));
                 }
-                self.tasks = tasks;
+                self.active_run = Some(indices);
                 self.progress_done = 0;
                 self.progress_failed = 0;
                 let job = task::ExtractJob::from_config(&self.cfg);
-                self.cancel = Some(task::spawn_extract(urls, job, self.tx()));
+                self.cancel = Some(task::spawn_extract(pairs, job, self.tx()));
                 self.busy = true;
             }
             TaskEvent::ListFailed(e) => {
@@ -186,9 +250,16 @@ impl App {
             }
             TaskEvent::ItemUpdate { index, item } => {
                 if index < self.tasks.len() {
+                    let terminal = matches!(
+                        item.status,
+                        TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled
+                    );
                     self.tasks[index] = item.clone();
+                    if terminal {
+                        self.persist_history();
+                    }
                 }
-                if self.tab == Tab::Single && index == 0 {
+                if Some(index) == self.single_task_index {
                     match item.status {
                         TaskStatus::Done => {
                             self.single_msg =
@@ -207,11 +278,51 @@ impl App {
                 self.progress_failed = failed;
             }
             TaskEvent::Finished { cancelled } => {
-                self.busy = false;
-                self.cancel = None;
                 if cancelled {
-                    self.log("批量任务已取消。");
+                    // 把本次运行中仍在等待/提取中的条目标记为已取消
+                    if let Some(indices) = &self.active_run {
+                        for &i in indices {
+                            if i < self.tasks.len()
+                                && matches!(
+                                    self.tasks[i].status,
+                                    TaskStatus::Pending | TaskStatus::Fetching
+                                )
+                            {
+                                self.tasks[i].status = TaskStatus::Cancelled;
+                            }
+                        }
+                        self.persist_history();
+                    }
+                    self.log("任务已取消。");
                 }
+                self.busy = false;
+                self.active_run = None;
+                self.cancel = None;
+            }
+            TaskEvent::UpdateCheckDone(result) => match result {
+                Ok(Some(info)) => {
+                    self.update_ui = UpdateUi::Available(info.clone());
+                    self.log(format!(
+                        "发现新版本 v{}（{}），可在【设置】页下载安装",
+                        info.version, info.asset_name
+                    ));
+                }
+                Ok(None) => {
+                    self.update_ui = UpdateUi::UpToDate;
+                    self.log(format!(
+                        "软件已是最新版本 v{}。",
+                        crate::update::current_version()
+                    ));
+                }
+                Err(e) => {
+                    self.update_ui = UpdateUi::Failed(e.clone());
+                    self.log(format!("检查更新失败：{e}（如果尚未发布带安装包的版本，属正常现象）"));
+                }
+            },
+            TaskEvent::UpdateInstallStarted => {
+                self.update_downloading = false;
+                self.log("安装程序已启动：软件即将退出，更新完成后请重新打开。");
+                self.close_for_update(ctx);
             }
         }
         ctx.request_repaint();
@@ -256,12 +367,16 @@ impl App {
             self.single_msg = Some("请输入有效的文章链接".to_string());
             return;
         }
-        self.tasks = vec![TaskItem::new(&url)];
+        // 追加到共用提取记录列表
+        self.tasks.push(TaskItem::new(&url));
+        let idx = self.tasks.len() - 1;
+        self.single_task_index = Some(idx);
+        self.active_run = Some(vec![idx]);
         self.single_msg = Some("提取中…".to_string());
         self.progress_done = 0;
         self.progress_failed = 0;
         let job = task::ExtractJob::from_config(&self.cfg);
-        self.cancel = Some(task::spawn_extract(vec![url], job, self.tx()));
+        self.cancel = Some(task::spawn_extract(vec![(idx, url)], job, self.tx()));
         self.busy = true;
     }
 
@@ -272,7 +387,8 @@ impl App {
         let (tx, rx) = channel();
         self.login_rx = Some(rx);
         self.login_pending = true;
-        crate::login::open_login_window(tx);
+        // 独立子进程承载登录窗口，避免与 GUI 事件循环冲突导致闪退
+        crate::login::spawn_login_process(tx);
         self.log("已打开登录窗口：请在窗口中登录公众号平台（mp.weixin.qq.com），登录成功后窗口会自动关闭并抓取凭证。");
     }
 
@@ -338,15 +454,19 @@ impl App {
             self.log("没有可提取的链接（每行需要以 http 开头）");
             return;
         }
-        let mut tasks = Vec::new();
+        let mut pairs = Vec::new();
+        let mut indices = Vec::new();
         for u in &urls {
-            tasks.push(TaskItem::new(u));
+            self.tasks.push(TaskItem::new(u));
+            let idx = self.tasks.len() - 1;
+            indices.push(idx);
+            pairs.push((idx, u.clone()));
         }
-        self.tasks = tasks;
+        self.active_run = Some(indices);
         self.progress_done = 0;
         self.progress_failed = 0;
         let job = task::ExtractJob::from_config(&self.cfg);
-        self.cancel = Some(task::spawn_extract(urls, job, self.tx()));
+        self.cancel = Some(task::spawn_extract(pairs, job, self.tx()));
         self.busy = true;
     }
 
@@ -384,6 +504,18 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("微信公众号推文源码提取工具");
+                ui.separator();
+                // 导出模式开关：左源码 / 右文档
+                let r1 = ui.radio_value(&mut self.cfg.doc_mode, false, "源码模式");
+                let r2 = ui.radio_value(&mut self.cfg.doc_mode, true, "文档模式");
+                if r1.changed() || r2.changed() {
+                    self.save_cfg();
+                    self.log(if self.cfg.doc_mode {
+                        "已切换到文档模式：导出 Word 文档（含标题、排版与内嵌图片）"
+                    } else {
+                        "已切换到源码模式：导出正文 HTML 源码 txt"
+                    });
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.selectable_label(self.tab == Tab::Settings, "设置").clicked() {
                         self.tab = Tab::Settings;
@@ -423,7 +555,7 @@ impl eframe::App for App {
             }
         });
 
-        if self.busy || self.searching || self.listing || self.login_pending {
+        if self.busy || self.searching || self.listing || self.login_pending || self.update_downloading {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -450,6 +582,10 @@ impl App {
             ui.add_space(6.0);
             ui.label(m);
         }
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label("提取记录（单篇与批量共用，持久化保存）");
+        self.ui_task_table(ui);
     }
 
     fn ui_batch(&mut self, ui: &mut egui::Ui) {
@@ -595,41 +731,53 @@ impl App {
         if total == 0 {
             return;
         }
-        let frac = if total == 0 {
-            0.0
-        } else {
-            (self.progress_done as f32) / (total as f32)
-        };
-        ui.add(
-            egui::ProgressBar::new(frac).text(format!(
-                "成功 {} / {}，失败 {}",
-                self.progress_done, total, self.progress_failed
-            )),
-        );
         if self.busy {
+            let frac = if total == 0 {
+                0.0
+            } else {
+                (self.progress_done as f32) / (self.progress_done + self.progress_failed).max(1) as f32
+            };
+            ui.add(
+                egui::ProgressBar::new(frac).text(format!(
+                    "本次运行：成功 {}，失败 {}",
+                    self.progress_done, self.progress_failed
+                )),
+            );
             ui.horizontal(|ui| {
-                if ui.button("取消批量任务").clicked() {
+                if ui.button("取消任务").clicked() {
                     if let Some(c) = &self.cancel {
                         c.store(true, Ordering::Relaxed);
                     }
                     self.log("已请求取消…");
                 }
             });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(format!("共 {} 条提取记录（点击“保存位置”可直接打开文件）", total));
+                if ui.small_button("清空历史").clicked() {
+                    self.tasks.clear();
+                    self.single_task_index = None;
+                    self.persist_history();
+                    self.log("已清空提取记录。");
+                }
+            });
         }
         ui.add_space(4.0);
-        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+        let tasks = self.tasks.clone();
+        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
             egui::Grid::new("task_grid")
                 .striped(true)
-                .num_columns(4)
+                .num_columns(5)
                 .spacing([12.0, 3.0])
                 .show(ui, |ui| {
                     ui.strong("文章标题");
                     ui.strong("状态");
-                    ui.strong("保存位置");
+                    ui.strong("提取时间");
+                    ui.strong("保存位置（点击打开）");
                     ui.strong("错误信息");
                     ui.end_row();
-                    let tasks = self.tasks.clone();
-                    for t in &tasks {
+                    // 最新记录显示在最上面
+                    for (i, t) in tasks.iter().enumerate().rev() {
                         ui.label(t.title.clone().unwrap_or_else(|| t.url.clone()));
                         let (color, text) = match t.status {
                             TaskStatus::Pending => (egui::Color32::GRAY, t.status.label()),
@@ -641,15 +789,46 @@ impl App {
                             TaskStatus::Cancelled => (egui::Color32::GRAY, t.status.label()),
                         };
                         ui.colored_label(color, text);
-                        ui.label(t.path.clone().unwrap_or_default());
+                        ui.monospace(t.finished_at.clone().unwrap_or_default());
+                        // 保存位置：已完成的条目可点击，用默认应用打开
+                        if let (TaskStatus::Done, Some(p)) = (&t.status, &t.path) {
+                            let file_name = std::path::Path::new(p)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| p.clone());
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&file_name)
+                                        .color(egui::Color32::from_rgb(110, 170, 255)),
+                                )
+                                .sense(egui::Sense::click()),
+                            );
+                            if resp.clicked() {
+                                self.open_with_default_app(p);
+                            }
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            resp.on_hover_text(p);
+                        } else {
+                            ui.label("");
+                        }
                         ui.label(t.error.clone().unwrap_or_default());
                         ui.end_row();
+                        let _ = i;
                     }
                 });
         });
     }
 
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        // 设置页内容较多，整页可滚动
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            self.ui_settings_inner(ui);
+        });
+    }
+
+    fn ui_settings_inner(&mut self, ui: &mut egui::Ui) {
         ui.heading("设置");
         ui.add_space(6.0);
 
@@ -695,6 +874,17 @@ impl App {
 
                 ui.label("剔除视频/iframe 组件：");
                 ui.checkbox(&mut self.cfg.rules.drop_iframes, "");
+                ui.end_row();
+
+                ui.label("图片宽度上限（轮播/多图组合不受限）：");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.cfg.rules.img_max_width_px)
+                            .range(0..=2000)
+                            .suffix(" px"),
+                    );
+                    ui.label("0 = 不限制");
+                });
                 ui.end_row();
 
                 ui.label("文章列表翻页间隔：");
@@ -751,6 +941,110 @@ impl App {
         }
 
         ui.add_space(14.0);
+        ui.heading("软件更新");
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(format!("当前版本：v{}", crate::update::current_version()));
+            let checking = matches!(self.update_ui, UpdateUi::Checking);
+            if ui
+                .add_enabled(
+                    !checking && !self.update_downloading,
+                    egui::Button::new("检查更新"),
+                )
+                .clicked()
+            {
+                self.update_ui = UpdateUi::Checking;
+                let tx = self.tx();
+                std::thread::spawn(move || {
+                    let _ = tx.send(TaskEvent::UpdateCheckDone(check_for_updates()));
+                });
+            }
+            if checking || self.update_downloading {
+                ui.spinner();
+            }
+        });
+        match self.update_ui.clone() {
+            UpdateUi::UpToDate => {
+                ui.colored_label(egui::Color32::from_rgb(120, 220, 120), "✅ 已是最新版本");
+            }
+            UpdateUi::Available(info) => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(240, 180, 80),
+                    format!(
+                        "🆕 发现新版本 v{}（{}）——覆盖安装，提取记录与设置保留",
+                        info.version, info.asset_name
+                    ),
+                );
+                if ui
+                    .add_enabled(
+                        !self.update_downloading,
+                        egui::Button::new("下载并静默安装"),
+                    )
+                    .clicked()
+                {
+                    self.update_downloading = true;
+                    let tx = self.tx();
+                    let install_dir = crate::config::install_dir();
+                    std::thread::spawn(move || {
+                        let result = (|| -> anyhow::Result<()> {
+                            let client = crate::net::build_client()?;
+                            let path = crate::update::download_installer(&client, &info)?;
+                            crate::update::run_installer_silent(&path, &install_dir)
+                        })();
+                        match result {
+                            Ok(()) => {
+                                let _ = tx.send(TaskEvent::Log(
+                                    "安装程序已启动：软件即将退出，更新完成后请重新打开。".into(),
+                                ));
+                                let _ = tx.send(TaskEvent::UpdateInstallStarted);
+                            }
+                            Err(e) => {
+                                let _ = tx.send(TaskEvent::UpdateCheckDone(Err(format!(
+                                    "下载或启动安装程序失败：{e:#}"
+                                ))));
+                            }
+                        }
+                    });
+                }
+                if self.update_downloading {
+                    ui.label("正在下载安装包…（完成后软件会自动退出并静默安装，稍后请重新打开）");
+                }
+            }
+            UpdateUi::Failed(e) => {
+                ui.colored_label(egui::Color32::GRAY, format!("检查更新失败：{e}"));
+            }
+            UpdateUi::Idle | UpdateUi::Checking => {}
+        }
+
+        ui.add_space(14.0);
+        ui.heading("软件占用");
+        ui.add_space(4.0);
+        let dir = crate::config::install_dir();
+        ui.label(format!("安装 / 数据目录：{}", dir.display()));
+        if self.usage_bytes.is_none() {
+            self.usage_bytes = Some(dir_size_recursive(&dir));
+        }
+        ui.horizontal(|ui| {
+            let size_text = self
+                .usage_bytes
+                .map(human_size)
+                .unwrap_or_else(|| "未统计".to_string());
+            ui.label(format!("当前占用：{size_text}（程序 + 日志 + 提取记录）"));
+            if ui.small_button("刷新").clicked() {
+                self.usage_bytes = Some(dir_size_recursive(&dir));
+            }
+            if ui.small_button("清空日志").clicked() {
+                match crate::logger::clear_logs() {
+                    Ok(()) => {
+                        self.usage_bytes = None;
+                        self.log("日志已清空。");
+                    }
+                    Err(e) => self.log(format!("清空日志失败：{e:#}")),
+                }
+            }
+        });
+
+        ui.add_space(14.0);
         ui.heading("登录凭证（公众号平台 mp.weixin.qq.com）");
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -801,5 +1095,81 @@ impl App {
             ui.add_space(4.0);
             ui.colored_label(egui::Color32::from_rgb(120, 220, 120), "✅ 当前凭证可用");
         }
+    }
+}
+
+/// Windows 标准打开方式：ShellExecuteW "open"，由系统调起默认关联程序。
+#[cfg(windows)]
+fn shell_open(path: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    let file_w: Vec<u16> = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            verb: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    let result = unsafe {
+        ShellExecuteW(
+            0,
+            std::ptr::null(), // 默认动词 "open"
+            file_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if result as usize > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecute 返回码 {result}（无关联程序或路径无效）"))
+    }
+}
+
+/// 启动时的后台更新检查结果（带错误信息）。
+fn check_for_updates() -> Result<Option<crate::update::ReleaseInfo>, String> {
+    let client = crate::net::build_client().map_err(|e| format!("{e:#}"))?;
+    crate::update::fetch_latest(&client).map_err(|e| format!("{e:#}"))
+}
+
+/// 递归统计目录大小。
+fn dir_size_recursive(dir: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&d) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(meta) = e.metadata() {
+                    total += meta.len();
+                }
+            }
+        }
+    }
+    total
+}
+
+/// 人类可读的文件大小。
+fn human_size(n: u64) -> String {
+    let units = ["B", "KB", "MB", "GB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i + 1 < units.len() {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", units[i])
     }
 }
