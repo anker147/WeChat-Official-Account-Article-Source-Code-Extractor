@@ -25,8 +25,15 @@ pub struct LoginOutcome {
 }
 
 /// 子进程入口：`--login-window` 参数调用。
-/// 打开登录窗口 → 轮询登录态 → 结果以单行 JSON 输出到 stdout。
+/// 打开登录窗口 → 轮询登录态 → 结果写入 `--result` 指定的文件（同时打印 stdout 兜底）。
 pub fn run_login_window_standalone() {
+    let args: Vec<String> = std::env::args().collect();
+    let result_file = args
+        .iter()
+        .position(|a| a == "--result")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+
     let result = run_login_window();
     let payload = match result {
         Ok(outcome) => json!({
@@ -35,12 +42,15 @@ pub fn run_login_window_standalone() {
         }),
         Err(e) => json!({ "error": format!("{e:#}") }),
     };
+    if let Some(path) = &result_file {
+        let _ = std::fs::write(path, payload.to_string());
+    }
     let mut stdout = std::io::stdout();
     let _ = writeln!(stdout, "{payload}");
     let _ = stdout.flush();
 }
 
-/// 主进程入口：启动登录子进程，在后台线程读取其 stdout 并把结果回传 GUI。
+/// 主进程入口：启动登录子进程，在后台线程等待结果并回传 GUI。
 pub fn spawn_login_process(result_tx: Sender<Result<LoginOutcome>>) {
     std::thread::spawn(move || {
         let result = run_login_child();
@@ -50,28 +60,71 @@ pub fn spawn_login_process(result_tx: Sender<Result<LoginOutcome>>) {
 
 fn run_login_child() -> Result<LoginOutcome> {
     let exe = std::env::current_exe().map_err(|e| anyhow!("无法定位程序自身：{e}"))?;
-    let mut command = std::process::Command::new(exe);
-    command
-        .arg("--login-window")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW：避免子进程弹出控制台窗口
-        command.creation_flags(0x0800_0000);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|e| anyhow!("启动登录窗口失败：{e}"))?;
+    let result_path = std::env::temp_dir().join(format!(
+        "wx_login_result_{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&result_path);
 
-    let mut output = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        use std::io::Read;
-        let _ = stdout.read_to_string(&mut output);
+    // 首选：CreateProcess + stdout 管道（重试 3 次，规避偶发的 os error 50）
+    let mut spawned: Option<std::process::Child> = None;
+    let mut last_err = String::new();
+    for attempt in 1..=3u32 {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--login-window")
+            .arg("--result")
+            .arg(&result_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW：避免子进程弹出控制台窗口
+            cmd.creation_flags(0x0800_0000);
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                spawned = Some(child);
+                break;
+            }
+            Err(e) => {
+                last_err = format!("第 {attempt} 次尝试：{e}");
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
+        }
     }
-    let _ = child.wait();
-    parse_login_output(&output)
+
+    if let Some(mut child) = spawned {
+        // 管道方式：等待子进程退出并读取 stdout 结果
+        let mut output = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            use std::io::Read;
+            let _ = stdout.read_to_string(&mut output);
+        }
+        let _ = child.wait();
+        let parsed = parse_login_output(&output)?;
+        let _ = std::fs::remove_file(&result_path);
+        return Ok(parsed);
+    }
+
+    // 回退：ShellExecuteW 启动（系统标准方式）+ 轮询结果文件
+    let params = format!("--login-window --result \"{}\"", result_path.display());
+    crate::update::shell_execute(&exe.display().to_string(), &params).map_err(|e| {
+        anyhow!("启动登录窗口失败：{e}；{last_err}（可到设置页手动粘贴 Cookie 兜底）")
+    })?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+    loop {
+        if result_path.exists() {
+            let text = std::fs::read_to_string(&result_path).unwrap_or_default();
+            let parsed = parse_login_output(&text)?;
+            let _ = std::fs::remove_file(&result_path);
+            return Ok(parsed);
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(anyhow!("等待登录结果超时（30 分钟），请重试或手动粘贴 Cookie"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 /// 解析子进程 stdout 中的单行 JSON 结果。
