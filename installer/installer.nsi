@@ -17,11 +17,11 @@ InstallDir "$LOCALAPPDATA\Programs\WxArticleExtractor"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
-VIProductVersion "0.1.8.0"
+VIProductVersion "0.1.9.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APPNAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APPNAME} 安装程序"
-VIAddVersionKey /LANG=2052 "FileVersion" "0.1.8"
-VIAddVersionKey /LANG=2052 "ProductVersion" "0.1.8"
+VIAddVersionKey /LANG=2052 "FileVersion" "0.1.9"
+VIAddVersionKey /LANG=2052 "ProductVersion" "0.1.9"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "黑龙江外国语学院信息工程学院"
 
 ; 中文安装向导（MUI2）：目录选择/安装/卸载页与按钮全部为简体中文
@@ -95,6 +95,12 @@ Section "安装"
   ; 记录本次安装路径（供下次安装自动寻找，卸载时删除）
   CreateDirectory "${INSTALLMARKDIR}"
   WriteINIStr "${INSTALLMARK}" "install" "path" "$INSTDIR"
+
+  ; 清理应用内更新下载的安装包所在 update\ 目录：
+  ; 若本次安装器正是从该目录运行的，文件自身被占用无法立即删除，
+  ; 因此启动一个延迟 3 秒的清理命令，待本安装器退出、文件解锁后删除
+  IfFileExists "$INSTDIR\update\*.*" 0 +2
+    Exec '"$SYSDIR\cmd.exe" /C ping -n 4 127.0.0.1 > nul & rmdir /s /q $\"$INSTDIR\update$\"'
 SectionEnd
 
 Section "Uninstall"
