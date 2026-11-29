@@ -22,10 +22,16 @@ VIAddVersionKey /LANG=2052 "ProductName" "${APPNAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APPNAME} 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "0.1.1"
 VIAddVersionKey /LANG=2052 "ProductVersion" "0.1.1"
+VIAddVersionKey /LANG=2052 "LegalCopyright" "黑龙江外国语学院信息工程学院"
 
-Page directory
-Page instfiles
-UninstPage instfiles
+; 中文安装向导（MUI2）：目录选择/安装/卸载页与按钮全部为简体中文
+!include "MUI2.nsh"
+!define MUI_ABORTWARNING
+
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "SimpChinese"
 
 ; 读取用户真实桌面路径（含桌面重定向到其他盘的情况），结果存 $R0
 Function GetDesktopDir
