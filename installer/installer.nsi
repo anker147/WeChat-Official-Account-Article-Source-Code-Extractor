@@ -17,11 +17,11 @@ InstallDir "$LOCALAPPDATA\Programs\WxArticleExtractor"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
-VIProductVersion "0.1.7.0"
+VIProductVersion "0.1.8.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APPNAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APPNAME} 安装程序"
-VIAddVersionKey /LANG=2052 "FileVersion" "0.1.7"
-VIAddVersionKey /LANG=2052 "ProductVersion" "0.1.7"
+VIAddVersionKey /LANG=2052 "FileVersion" "0.1.8"
+VIAddVersionKey /LANG=2052 "ProductVersion" "0.1.8"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "黑龙江外国语学院信息工程学院"
 
 ; 中文安装向导（MUI2）：目录选择/安装/卸载页与按钮全部为简体中文
@@ -38,18 +38,21 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "黑龙江外国语学院信息工�
 !define INSTALLMARKDIR "$APPDATA\WxArticleExtractor"
 !define INSTALLMARK "$APPDATA\WxArticleExtractor\installer.ini"
 
-; 安装包启动时：自动寻找上次安装目录并预填
+; 安装包启动时：自动寻找上次安装目录并预填。
+; 注意：命令行显式给出 /D= 时（应用内静默更新），$INSTDIR 会不等于编译期默认目录，
+; 此时必须无条件尊重 /D，不得用指针文件覆盖。
+!define DEFAULTDIR "$LOCALAPPDATA\Programs\WxArticleExtractor"
 Function .onInit
-  ClearErrors
-  ReadIniStr $R0 "${INSTALLMARK}" "install" "path"
-  IfFileExists "$R0\${EXENAME}" 0 skip_mark
-    StrCpy $INSTDIR "$R0"
-    Goto done_init
-skip_mark:
-  ; 兜底：更早版本（v0.1.1）的默认安装位置
-  IfFileExists "$LOCALAPPDATA\WxArticleExtractor\${EXENAME}" 0 +2
-    StrCpy $INSTDIR "$LOCALAPPDATA\WxArticleExtractor"
-done_init:
+  ${If} $INSTDIR == "${DEFAULTDIR}"
+    ; 未通过 /D 指定路径（使用默认值）：自动寻找上次安装目录
+    ReadIniStr $R0 "${INSTALLMARK}" "install" "path"
+    ${If} ${FileExists} "$R0\${EXENAME}"
+      StrCpy $INSTDIR "$R0"
+    ${ElseIf} ${FileExists} "$LOCALAPPDATA\WxArticleExtractor\${EXENAME}"
+      ; 兜底：更早版本（v0.1.1）的默认安装位置
+      StrCpy $INSTDIR "$LOCALAPPDATA\WxArticleExtractor"
+    ${EndIf}
+  ${EndIf}
 FunctionEnd
 
 ; 读取用户真实桌面路径（含桌面重定向到其他盘的情况），结果存 $R0
@@ -78,7 +81,7 @@ Section "安装"
   ; 桌面快捷方式（真实桌面路径，桌面重定向也能正确放置）
   Call GetDesktopDir
   Pop $R0
-  CreateShortCut "$R0\${APPNAME}.lnk" "$INSTDIR\${EXENAME}"
+  CreateShortCut "$R0\${APPNAME}.lnk" "$INSTDIR\${EXENAME}" "" "$INSTDIR\${EXENAME}" 0
 
   ; 开始菜单快捷方式（真实开始菜单路径，兜底 $SMPROGRAMS）
   ReadRegStr $R1 HKCU "${SHELLFOLDERS}" "Programs"
@@ -86,7 +89,7 @@ Section "安装"
     StrCpy $R1 "$SMPROGRAMS"
   ExpandEnvStrings $R1 "$R1"
   CreateDirectory "$R1\${APPNAME}"
-  CreateShortCut "$R1\${APPNAME}\${APPNAME}.lnk" "$INSTDIR\${EXENAME}"
+  CreateShortCut "$R1\${APPNAME}\${APPNAME}.lnk" "$INSTDIR\${EXENAME}" "" "$INSTDIR\${EXENAME}" 0
   CreateShortCut "$R1\${APPNAME}\卸载.lnk" "$INSTDIR\Uninstall.exe"
 
   ; 记录本次安装路径（供下次安装自动寻找，卸载时删除）

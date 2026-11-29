@@ -135,10 +135,14 @@ fn run_gui() {
     #[cfg(windows)]
     detach_console();
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([1050.0, 720.0])
+        .with_title("微信公众号推文源码提取工具");
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1050.0, 720.0])
-            .with_title("微信公众号推文源码提取工具"),
+        viewport,
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -187,4 +191,16 @@ fn install_cjk_fonts(ctx: &eframe::egui::Context) {    const CANDIDATES: [&str; 
         }
     }
     // 找不到中文字体时使用默认字体（界面文字可能显示为方块，但功能不受影响）
+}
+
+/// 加载应用图标（嵌入资源里的 assets/app.ico），供窗口与任务栏显示。
+fn load_app_icon() -> Option<eframe::egui::IconData> {
+    let bytes = include_bytes!("../assets/app.ico");
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    Some(eframe::egui::IconData {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+    })
 }
