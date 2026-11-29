@@ -822,10 +822,12 @@ impl App {
     }
 
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
-        // 设置页内容较多，整页可滚动
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            self.ui_settings_inner(ui);
-        });
+        // 设置页内容较多，整页可滚动（滚轮/拖拽滚动，不显示滚动条）
+        egui::ScrollArea::vertical()
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                self.ui_settings_inner(ui);
+            });
     }
 
     fn ui_settings_inner(&mut self, ui: &mut egui::Ui) {
