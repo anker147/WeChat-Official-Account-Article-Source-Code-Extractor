@@ -17,11 +17,11 @@ InstallDir "$LOCALAPPDATA\Programs\WxArticleExtractor"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
-VIProductVersion "0.1.5.0"
+VIProductVersion "0.1.6.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APPNAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APPNAME} 安装程序"
-VIAddVersionKey /LANG=2052 "FileVersion" "0.1.5"
-VIAddVersionKey /LANG=2052 "ProductVersion" "0.1.5"
+VIAddVersionKey /LANG=2052 "FileVersion" "0.1.6"
+VIAddVersionKey /LANG=2052 "ProductVersion" "0.1.6"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "黑龙江外国语学院信息工程学院"
 
 ; 中文安装向导（MUI2）：目录选择/安装/卸载页与按钮全部为简体中文
@@ -32,6 +32,25 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "黑龙江外国语学院信息工�
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
+
+; 安装指针文件（非注册表）：记录上次安装路径，供下次安装自动寻找；
+; 卸载时随之删除，无任何残余
+!define INSTALLMARKDIR "$APPDATA\WxArticleExtractor"
+!define INSTALLMARK "$APPDATA\WxArticleExtractor\installer.ini"
+
+; 安装包启动时：自动寻找上次安装目录并预填
+Function .onInit
+  ClearErrors
+  ReadIniStr $R0 "${INSTALLMARK}" "install" "path"
+  IfFileExists "$R0\${EXENAME}" 0 skip_mark
+    StrCpy $INSTDIR "$R0"
+    Goto done_init
+skip_mark:
+  ; 兜底：更早版本（v0.1.1）的默认安装位置
+  IfFileExists "$LOCALAPPDATA\WxArticleExtractor\${EXENAME}" 0 +2
+    StrCpy $INSTDIR "$LOCALAPPDATA\WxArticleExtractor"
+done_init:
+FunctionEnd
 
 ; 读取用户真实桌面路径（含桌面重定向到其他盘的情况），结果存 $R0
 Function GetDesktopDir
@@ -69,6 +88,10 @@ Section "安装"
   CreateDirectory "$R1\${APPNAME}"
   CreateShortCut "$R1\${APPNAME}\${APPNAME}.lnk" "$INSTDIR\${EXENAME}"
   CreateShortCut "$R1\${APPNAME}\卸载.lnk" "$INSTDIR\Uninstall.exe"
+
+  ; 记录本次安装路径（供下次安装自动寻找，卸载时删除）
+  CreateDirectory "${INSTALLMARKDIR}"
+  WriteINIStr "${INSTALLMARK}" "install" "path" "$INSTDIR"
 SectionEnd
 
 Section "Uninstall"
@@ -92,4 +115,8 @@ Section "Uninstall"
   Delete "$R1\${APPNAME}\${APPNAME}.lnk"
   Delete "$R1\${APPNAME}\卸载.lnk"
   RMDir "$R1\${APPNAME}"
+
+  ; 删除安装指针文件（无残余）
+  Delete "${INSTALLMARK}"
+  RMDir "${INSTALLMARKDIR}"
 SectionEnd
