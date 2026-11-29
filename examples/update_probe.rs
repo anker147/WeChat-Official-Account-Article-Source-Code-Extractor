@@ -12,15 +12,28 @@ fn main() {
     };
     println!("STEP1 build_client OK");
 
-    let latest = match update::fetch_release_by_tag(&client, "v0.1.3") {
+    let latest = match std::env::args().nth(1) {
+        // 传入 tag（如 v0.1.3）则拉取指定 Release 测试下载链路；否则走真实"检查更新"
+        Some(tag) => update::fetch_release_by_tag(&client, &tag)
+            .map(|v| Some(v))
+            .map_err(|e| anyhow::anyhow!("{e:#}")),
+        None => update::fetch_latest(&client),
+    };
+    let info = match latest {
         Ok(v) => v,
         Err(e) => {
-            println!("STEP2 fetch_release_by_tag 失败: {e:#}");
+            println!("STEP2 fetch_latest 失败: {e:#}");
             return;
         }
     };
-    let info = latest;
-    println!("STEP2 拉取 Release v{} asset={}", info.version, info.asset_url);
+    let info = match info {
+        Some(i) => i,
+        None => {
+            println!("STEP2 已是最新版本（无更新），与启动时检查逻辑一致");
+            return;
+        }
+    };
+    println!("STEP2 发现新版本 v{} asset={}", info.version, info.asset_url);
 
     let path = match update::download_installer(&info, &std::env::temp_dir(), &|d, t, r| {
         if t > 0 {
