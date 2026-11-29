@@ -118,6 +118,8 @@ pub enum TaskEvent {
     Finished { cancelled: bool },
     /// 更新检查结果：Ok(Some(info))=有新版本；Ok(None)=已是最新
     UpdateCheckDone(std::result::Result<Option<crate::update::ReleaseInfo>, String>),
+    /// 安装包下载进度（已下载字节 / 总字节 / 线路序号）
+    DownloadProgress { downloaded: u64, total: u64, route: usize },
     /// 静默安装程序已启动，GUI 应保存数据并退出
     UpdateInstallStarted,
 }

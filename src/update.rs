@@ -2,6 +2,7 @@
 //! 比对版本号，下载安装包并静默安装（增量覆盖，用户数据保留）。
 
 use anyhow::{anyhow, Context, Result};
+use std::io::{Read, Write};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -108,33 +109,87 @@ fn parse_release(v: &Value, tag: &str) -> Option<ReleaseInfo> {
     })
 }
 
-/// 下载安装包到临时目录，返回本地路径。
-/// 使用独立的宽松超时客户端（5 分钟总超时），避免大文件在较慢网络下被 30 秒总超时掐断。
-pub fn download_installer(_client: &reqwest::blocking::Client, info: &ReleaseInfo) -> Result<PathBuf> {
+/// 下载候选线路：官方直连 + 常用 GitHub 加速镜像（按顺序尝试）。
+fn download_routes(asset_url: &str) -> Vec<String> {
+    let mut v = vec![asset_url.to_string()];
+    for prefix in [
+        "https://ghproxy.net/",
+        "https://mirror.ghproxy.com/",
+        "https://gh.llkk.cc/",
+    ] {
+        v.push(format!("{}{}", prefix, asset_url));
+    }
+    v
+}
+
+/// 下载安装包到临时目录（多线路 + 每线路重试 + 实时进度回调）。
+/// `progress(downloaded_bytes, total_bytes, route_index)`。
+/// 返回安装包本地路径。
+pub fn download_installer(
+    info: &ReleaseInfo,
+    install_dir: &std::path::Path,
+    progress: &dyn Fn(u64, u64, usize),
+) -> Result<PathBuf> {
+    let _ = install_dir;
     let client = reqwest::blocking::Client::builder()
         .user_agent(crate::net::DESKTOP_UA)
         .timeout(std::time::Duration::from_secs(300))
         .connect_timeout(std::time::Duration::from_secs(15))
         .build()
         .context("构建下载客户端失败")?;
-    let bytes = client
-        .get(&info.asset_url)
-        .send()
-        .context("下载安装包失败")?
-        .error_for_status()
-        .context("下载安装包返回错误")?
-        .bytes()
-        .context("读取安装包失败")?;
-    if bytes.len() < 100_000 {
-        return Err(anyhow!(
-            "下载内容异常（仅 {} 字节），可能是网络限制或占位响应",
-            bytes.len()
-        ));
+    let routes = download_routes(&info.asset_url);
+    let path = std::env::temp_dir().join(&info.asset_name);
+    let mut last_err = String::new();
+    for (route_idx, url) in routes.iter().enumerate() {
+        for attempt in 1..=2u32 {
+            progress(0, 0, route_idx);
+            match try_download_once(&client, url, &path, route_idx, attempt, progress) {
+                Ok(()) => return Ok(path),
+                Err(e) => {
+                    last_err = format!("线路{}第{}次尝试：{e:#}", route_idx + 1, attempt);
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+            }
+        }
     }
-    let dir = std::env::temp_dir();
-    let path = dir.join(&info.asset_name);
-    std::fs::write(&path, &bytes).with_context(|| format!("写入 {} 失败", path.display()))?;
-    Ok(path)
+    Err(anyhow!(
+        "所有下载线路均失败。{}。可在 Release 页面手动下载安装包后双击安装（会装回原目录）。",
+        last_err
+    ))
+}
+
+fn try_download_once(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    path: &std::path::Path,
+    route_idx: usize,
+    attempt: u32,
+    progress: &dyn Fn(u64, u64, usize),
+) -> Result<()> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .context("请求失败")?
+        .error_for_status()
+        .context("HTTP 状态错误")?;
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = std::fs::File::create(path).context("创建临时文件失败")?;
+    let mut downloaded: u64 = 0;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = resp.read(&mut buf).context("读取下载流失败")?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n]).context("写入临时文件失败")?;
+        downloaded += n as u64;
+        progress(downloaded, total, route_idx);
+    }
+    if downloaded < 100_000 {
+        return Err(anyhow!("下载内容异常（仅 {downloaded} 字节，疑似占位响应）"));
+    }
+    let _ = attempt;
+    Ok(())
 }
 
 /// 静默运行安装程序（NSIS /S：增量覆盖安装，不删除用户数据）。

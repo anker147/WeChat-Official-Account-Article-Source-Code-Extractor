@@ -76,6 +76,7 @@ pub struct App {
     update_ui: UpdateUi,
     update_downloading: bool,
     update_dialog_open: bool,
+    download_progress: Option<(u64, u64, usize)>,
     usage_bytes: Option<u64>,
 
     // 日志
@@ -123,6 +124,7 @@ impl App {
             update_ui: UpdateUi::Idle,
             update_downloading: false,
             update_dialog_open: false,
+            download_progress: None,
             usage_bytes: None,
             logs: vec!["欢迎使用微信公众号推文源码提取工具。".to_string()],
         }
@@ -324,6 +326,9 @@ impl App {
                     self.log(format!("检查更新失败：{e}（如果尚未发布带安装包的版本，属正常现象）"));
                 }
             },
+            TaskEvent::DownloadProgress { downloaded, total, route } => {
+                self.download_progress = Some((downloaded, total, route));
+            }
             TaskEvent::UpdateInstallStarted => {
                 self.update_downloading = false;
                 self.log("安装程序已启动：软件即将退出，更新完成后请重新打开。");
@@ -336,12 +341,14 @@ impl App {
     /// 启动更新下载（设置页与更新弹窗共用）。
     fn start_update_download(&mut self, info: crate::update::ReleaseInfo) {
         self.update_downloading = true;
+        self.download_progress = None;
         let tx = self.tx();
         let install_dir = crate::config::install_dir();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
-                let client = crate::net::build_client()?;
-                let path = crate::update::download_installer(&client, &info)?;
+                let path = crate::update::download_installer(&info, &install_dir, &|d, t, r| {
+                    let _ = tx.send(TaskEvent::DownloadProgress { downloaded: d, total: t, route: r });
+                })?;
                 crate::update::run_installer_silent(&path, &install_dir)
             })();
             match result {
@@ -413,8 +420,9 @@ impl App {
                 if self.update_downloading {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("正在下载安装包…（下载完成后软件自动退出并安装，稍后重新打开即可）");
+                        ui.label(download_progress_text(self.download_progress));
                     });
+                    ui.label("（下载完成后软件自动退出并安装，稍后重新打开即可）");
                 }
             });
         self.update_dialog_open = open;
@@ -1080,7 +1088,10 @@ impl App {
                     self.start_update_download(info);
                 }
                 if self.update_downloading {
-                    ui.label("正在下载安装包…（完成后软件会自动退出并静默安装，稍后请重新打开）");
+                    ui.label(format!(
+                        "{}（完成后软件会自动退出并静默安装，稍后请重新打开）",
+                        download_progress_text(self.download_progress)
+                    ));
                 }
             }
             UpdateUi::Failed(e) => {
@@ -1291,5 +1302,23 @@ mod tests {
         let md = "第一行\n\n\n\n第二行";
         let cleaned = clean_release_notes(md);
         assert_eq!(cleaned, "第一行\n\n第二行");
+    }
+}
+
+/// 更新下载进度的展示文本。
+fn download_progress_text(progress: Option<(u64, u64, usize)>) -> String {
+    match progress {
+        Some((d, t, r)) if t > 0 => format!(
+            "正在下载安装包：{:.1} MB / {:.1} MB（线路 {}）",
+            d as f64 / 1_048_576.0,
+            t as f64 / 1_048_576.0,
+            r + 1
+        ),
+        Some((d, _t, r)) => format!(
+            "正在下载安装包：已下载 {:.1} MB（线路 {}）",
+            d as f64 / 1_048_576.0,
+            r + 1
+        ),
+        None => "正在准备下载…".to_string(),
     }
 }

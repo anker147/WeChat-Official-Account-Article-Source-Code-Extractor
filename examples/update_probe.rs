@@ -22,7 +22,11 @@ fn main() {
     let info = latest;
     println!("STEP2 拉取 Release v{} asset={}", info.version, info.asset_url);
 
-    let path = match update::download_installer(&client, &info) {
+    let path = match update::download_installer(&info, &std::env::temp_dir(), &|d, t, r| {
+        if t > 0 {
+            println!("  线路{} 下载进度: {d}/{t} bytes", r + 1);
+        }
+    }) {
         Ok(p) => p,
         Err(e) => {
             println!("STEP3 download_installer 失败: {e:#}");
