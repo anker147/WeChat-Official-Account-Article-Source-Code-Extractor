@@ -190,11 +190,18 @@ pub fn list_articles(
             if ret == 200013 || ret == 200002 {
                 freq_retries += 1;
                 if freq_retries > 3 {
-                    bail!("平台限频次数过多，请稍后再试（已获取 {} 篇）", out.len());
+                    bail!(
+                        "平台限频次数过多（连续 3 次退避均被限），建议几分钟后再试（已获取 {} 篇）",
+                        out.len()
+                    );
                 }
-                log(format!("平台限频，第 {freq_retries} 次退避，等待 60 秒后重试…"));
+                log(format!(
+                    "平台限频（ret={ret}），第 {freq_retries}/3 次退避，等待 60 秒后重试本页…"
+                ));
                 std::thread::sleep(Duration::from_secs(60));
-                page -= 1; // 重试本页
+                // begin 未前进，page 也未自增——continue 即重试本页。
+                // （此前这里曾写 page -= 1，首页限频时 0-1 发生 usize 回绕，
+                //   导致循环误判"已达翻页上限"而直接退出、报 0 篇）
                 continue;
             }
             if ret != 0 {
