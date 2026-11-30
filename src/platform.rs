@@ -148,10 +148,14 @@ pub fn list_articles(
     let mut page = 0usize;
     let mut freq_retries = 0usize;
     let page_size = 5i64;
+    // 限频重试：递增等待（共约 11 分钟），并在每次重试前刷新 token
+    // （平台限频常与 token 绑定，新 token 有概率立即解除）
+    let retry_waits = [60u64, 120, 180, 300];
+    let mut token_owned = token.to_string();
 
     log(format!(
         "开始拉取文章列表：fakeid={fakeid}，token={}（前 6 位），时间范围 {} ~ {}",
-        &token[..token.len().min(6)],
+        &token_owned[..token_owned.len().min(6)],
         chrono::DateTime::from_timestamp(start_ts, 0)
             .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default(),
@@ -174,7 +178,7 @@ pub fn list_articles(
                 ("fakeid", fakeid.to_string()),
                 ("type", "9".to_string()),
                 ("query", String::new()),
-                ("token", token.to_string()),
+                ("token", token_owned.clone()),
                 ("lang", "zh_CN".to_string()),
                 ("f", "json".to_string()),
                 ("ajax", "1".to_string()),
@@ -189,16 +193,27 @@ pub fn list_articles(
         if let Some((ret, msg)) = base_resp_err(&v) {
             if ret == 200013 || ret == 200002 {
                 freq_retries += 1;
-                if freq_retries > 3 {
+                if freq_retries > retry_waits.len() {
                     bail!(
-                        "平台限频次数过多（连续 3 次退避均被限），建议几分钟后再试（已获取 {} 篇）",
+                        "平台限频持续超过 {} 分钟仍未解除。建议：① 半小时到一小时内不要再在浏览器操作公众号后台；\
+                         ② 在设置页重新登录获取新会话后重试（已获取 {} 篇）",
+                        retry_waits.iter().sum::<u64>() / 60,
                         out.len()
                     );
                 }
+                let wait = retry_waits[freq_retries - 1];
                 log(format!(
-                    "平台限频（ret={ret}），第 {freq_retries}/3 次退避，等待 60 秒后重试本页…"
+                    "平台限频（ret={ret}），第 {freq_retries}/{} 次退避，等待 {wait} 秒后重试本页…",
+                    retry_waits.len()
                 ));
-                std::thread::sleep(Duration::from_secs(60));
+                // 刷新 token：限频常与 token 绑定，新 token 可能立即解除
+                if let Ok(new_token) = fetch_token(client) {
+                    if new_token != token_owned {
+                        log("已获取新平台 token，用新 token 重试…".to_string());
+                        token_owned = new_token;
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(wait));
                 // begin 未前进，page 也未自增——continue 即重试本页。
                 // （此前这里曾写 page -= 1，首页限频时 0-1 发生 usize 回绕，
                 //   导致循环误判"已达翻页上限"而直接退出、报 0 篇）
