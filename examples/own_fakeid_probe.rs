@@ -84,19 +84,24 @@ fn main() {
                     let _ = webview.evaluate_script(
                         r#"(function(){
                             var h = window.__home || '';
-                            var m = h.match(/"fakeid"\s*:\s*"([^"]+)"/) || h.match(/fakeid[\"']?\s*[:=]\s*[\"']([A-Za-z0-9]+=*)[\"']/);
-                            window.__own = m ? m[1] : '';
-                            var snippet = '(missing)';
+                            var snips = [];
+                            var own = '';
+                            var pairs = [
+                                ["user_name", /user_name["']?\s*[:=]\s*["']([A-Za-z0-9_\-]+)["']/],
+                                ["gh", /["']?(gh_[A-Za-z0-9]+)["']/],
+                                ["fakeid", /fakeid["']?\s*[:=]\s*["']([A-Za-z0-9_=+\/\-]+)["']/]
+                            ];
+                            for (var i = 0; i < pairs.length; i++) {
+                                var mm = h.match(pairs[i][1]);
+                                if (mm) { own = mm[1]; snips.push(pairs[i][0] + '=>' + mm[1]); }
+                            }
                             try {
-                                if (window.wx && window.wx.common && window.wx.common.data) {
-                                    snippet = JSON.stringify(window.wx.common.data).slice(0, 400);
-                                } else {
-                                    var keys = [];
-                                    for (var k in window) { if (/wx|common|data/i.test(k)) { keys.push(k); } }
-                                    snippet = 'window keys: ' + keys.join(',').slice(0, 200);
-                                }
-                            } catch(e) { snippet = 'err ' + String(e); }
-                            var s = JSON.stringify({own: window.__own, found: !!m, home_len: h.length, snippet: snippet});
+                                if (window.wx) { snips.push('wx.keys=' + Object.keys(window.wx).join(',').slice(0,200)); }
+                                if (window.wx && window.wx.common) { snips.push('common.keys=' + Object.keys(window.wx.common).join(',').slice(0,200)); }
+                                if (window.wx && window.wx.cgiData) { snips.push('cgi=' + JSON.stringify(window.wx.cgiData).slice(0,300)); }
+                            } catch(e) { snips.push('err:' + e); }
+                            window.__own = own;
+                            var s = JSON.stringify({own: own, found: own.length > 0, home_len: h.length, snippet: snips.join(' | ').slice(0, 600)});
                             location.hash = 'R=' + btoa(unescape(encodeURIComponent(s))).replace(/\+/g,'-').replace(/\//g,'_');
                         })()"#,
                     );

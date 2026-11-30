@@ -133,6 +133,100 @@ fn random_delay(min_ms: u64, max_ms: u64) {
 /// 按时间范围分页拉取公众号文章列表（时间范围按发布时间，闭区间，单位秒）。
 /// `log` 用于向 GUI 汇报进度。
 #[allow(clippy::too_many_arguments)]
+/// 当前登录的公众号账号（平台后台首页可取到）。
+#[derive(Debug, Clone)]
+pub struct OwnAccount {
+    /// 账号的 user_name（形如 gh_xxxxxxxx），即"自己的 fakeid"
+    pub user_name: String,
+    /// 账号昵称
+    pub nick_name: String,
+}
+
+/// 获取当前登录账号自己的身份。
+/// 微信已限制 appmsg 接口只能查询登录账号自己的文章，因此必须用这里的 user_name 拉列表。
+pub fn fetch_own_account(
+    client: &reqwest::blocking::Client,
+    token: &str,
+) -> Result<OwnAccount> {
+    let url = format!(
+        "https://mp.weixin.qq.com/cgi-bin/home?t=home&token={token}&lang=zh_CN"
+    );
+    let html = crate::net::get_text(client, &url).context("获取后台首页失败")?;
+
+    let re_user = Regex::new(r#"user_name["']?\s*[:=]\s*["']([A-Za-z0-9_\-]+)["']"#).unwrap();
+    let re_nick = Regex::new(r#"nick_name["']?\s*[:=]\s*["']([^"']{1,120})["']"#).unwrap();
+
+    let user_name = re_user
+        .captures(&html)
+        .map(|c| c[1].to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "未能识别当前登录账号（登录可能已过期）。请在设置页重新登录后再试。"
+            )
+        })?;
+
+    let nick_name = re_nick
+        .captures(&html)
+        .map(|c| c[1].to_string())
+        .map(|s| decode_js_escapes(&s))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| user_name.clone());
+
+    Ok(OwnAccount {
+        user_name,
+        nick_name,
+    })
+}
+
+/// 解码 JS/HTML 中的转义（\uXXXX、\xXX、&quot; 等），用于昵称还原。
+fn decode_js_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                'u' if i + 5 < chars.len() => {
+                    let hex: String = chars[i + 2..i + 6].iter().collect();
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                            i += 6;
+                            continue;
+                        }
+                    }
+                    out.push(c);
+                    i += 1;
+                }
+                'x' if i + 3 < chars.len() => {
+                    let hex: String = chars[i + 2..i + 4].iter().collect();
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                            i += 4;
+                            continue;
+                        }
+                    }
+                    out.push(c);
+                    i += 1;
+                }
+                other => {
+                    out.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out.replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&#39;", "'")
+}
+
 pub fn list_articles(
     client: &reqwest::blocking::Client,
     token: &str,
@@ -152,7 +246,7 @@ pub fn list_articles(
     // 平台 200013 为账号级限频（刷新 token 无效），且急切重试可能续期。
     // 因此只做 2 次短退避后快速失败，把"等待 30-60 分钟"的决定交给用户。
     let retry_waits = [60u64, 120];
-    let mut token_owned = token.to_string();
+    let token_owned = token.to_string();
 
     log(format!(
         "开始拉取文章列表：fakeid={fakeid}，token={}（前 6 位），时间范围 {} ~ {}",

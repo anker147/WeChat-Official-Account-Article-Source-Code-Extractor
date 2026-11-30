@@ -6,7 +6,7 @@ use crate::config::{Config, OutputEncoding, ExtractRules};
 use crate::extract;
 use crate::fsio;
 use crate::platform;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use chrono::{Local, NaiveDate};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -112,6 +112,8 @@ pub enum TaskEvent {
     /// 文章列表拉取完成（时间范围内）
     ListDone(Vec<platform::ArticleMeta>),
     ListFailed(String),
+    /// 当前登录账号身份（昵称 + user_name）
+    OwnAccount { nick_name: String, user_name: String },
     /// 单个任务状态更新
     ItemUpdate { index: usize, item: TaskItem },
     Progress { done: usize, failed: usize, total: usize },
@@ -318,10 +320,22 @@ pub fn spawn_search(cookie: String, token: String, query: String, tx: Sender<Tas
 }
 
 /// 后台拉取文章列表（时间范围内），完成后发送 ListDone。
-pub fn spawn_list_articles(cookie: String, token: String, fakeid: String, start: NaiveDate, end: NaiveDate, cfg: &Config, tx: Sender<TaskEvent>) {
+///
+/// 微信已限制 appmsg 接口**只能查询登录账号自己**的文章，因此这里先取登录账号身份，
+/// 用其 user_name 作为 fakeid 拉取；若用户选择的公众号与登录账号不一致则明确报错。
+/// `expected`：用户在搜索结果中选择的公众号 (fakeid, nickname)，可为空。
+pub fn spawn_list_articles(
+    cookie: String,
+    token: String,
+    expected: Option<(String, String)>,
+    start: NaiveDate,
+    end: NaiveDate,
+    cfg: &Config,
+    tx: Sender<TaskEvent>,
+) {
     let delay_min = cfg.list_delay_min_ms;
     let delay_max = cfg.list_delay_max_ms;
-    let mut cfg_owned = cfg.clone();
+    let cfg_owned = cfg.clone();
     let cfg_shared = std::sync::Arc::new(std::sync::Mutex::new(cfg_owned));
     std::thread::spawn(move || {
         let result = (|| -> Result<Vec<platform::ArticleMeta>> {
@@ -331,6 +345,38 @@ pub fn spawn_list_articles(cookie: String, token: String, fakeid: String, start:
             } else {
                 token
             };
+            // 1) 取登录账号身份（appmsg 只能查自己）
+            let own = platform::fetch_own_account(&client, &token)?;
+            let _ = tx.send(TaskEvent::OwnAccount {
+                nick_name: own.nick_name.clone(),
+                user_name: own.user_name.clone(),
+            });
+            let _ = tx.send(TaskEvent::Log(format!(
+                "当前登录账号：{}（{}）",
+                own.nick_name, own.user_name
+            )));
+
+            // 2) 校验用户选择的公众号与登录账号是否一致
+            if let Some((sel_fakeid, sel_nick)) = &expected {
+                let same_fakeid = sel_fakeid == &own.user_name;
+                let nick_match = !sel_nick.trim().is_empty()
+                    && (own.nick_name.contains(sel_nick.trim())
+                        || sel_nick.trim().contains(&own.nick_name));
+                if !same_fakeid && !nick_match {
+                    bail!(
+                        "微信已限制「文章列表」接口只能拉取【当前登录账号自己】的文章。\n\
+                         当前登录：{}（{}）\n\
+                         您选择的是：{}\n\
+                         请改用「{}」的运营账号登录（设置页 → 打开登录窗口重新扫码），或直接改选当前登录账号。",
+                        own.nick_name,
+                        own.user_name,
+                        sel_nick,
+                        sel_nick
+                    );
+                }
+            }
+
+            // 3) 用登录账号自己的 fakeid 拉列表
             let tz = Local::now().timezone();
             let start_ts = start
                 .and_hms_opt(0, 0, 0)
@@ -351,7 +397,7 @@ pub fn spawn_list_articles(cookie: String, token: String, fakeid: String, start:
             platform::list_articles(
                 &client,
                 &token,
-                &fakeid,
+                &own.user_name,
                 start_ts,
                 end_ts,
                 delay_min,
@@ -375,6 +421,32 @@ pub fn spawn_list_articles(cookie: String, token: String, fakeid: String, start:
             }
             Err(e) => {
                 let _ = tx.send(TaskEvent::ListFailed(format!("{e:#}")));
+            }
+        }
+    });
+}
+
+/// 后台获取当前登录账号身份（登录后或手动刷新时调用）。
+pub fn spawn_fetch_own_account(cookie: String, token: String, tx: Sender<TaskEvent>) {
+    std::thread::spawn(move || {
+        let result = (|| -> Result<platform::OwnAccount> {
+            let client = crate::net::build_platform_client(&cookie)?;
+            let token = if token.trim().is_empty() {
+                platform::fetch_token(&client)?
+            } else {
+                token
+            };
+            platform::fetch_own_account(&client, &token)
+        })();
+        match result {
+            Ok(own) => {
+                let _ = tx.send(TaskEvent::OwnAccount {
+                    nick_name: own.nick_name,
+                    user_name: own.user_name,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(TaskEvent::Log(format!("获取当前登录账号失败：{e:#}")));
             }
         }
     });

@@ -49,6 +49,8 @@ pub struct App {
     selected_biz: Option<usize>,
     start_date: Option<NaiveDate>,
     end_date: Option<NaiveDate>,
+    /// 当前登录账号身份：(昵称, user_name)。appmsg 只能拉登录账号自己的文章。
+    own_account: Option<(String, String)>,
 
     // 批量（链接模式）
     links_text: String,
@@ -108,6 +110,7 @@ impl App {
             selected_biz: None,
             start_date: None,
             end_date: None,
+            own_account: None,
             links_text: String::new(),
             tasks: crate::task::load_history(),
             active_run: None,
@@ -256,6 +259,9 @@ impl App {
             TaskEvent::ListFailed(e) => {
                 self.listing = false;
                 self.log(format!("拉取文章列表失败：{e}"));
+            }
+            TaskEvent::OwnAccount { nick_name, user_name } => {
+                self.own_account = Some((nick_name, user_name));
             }
             TaskEvent::ItemUpdate { index, item } => {
                 if index < self.tasks.len() {
@@ -508,10 +514,12 @@ impl App {
     }
 
     fn start_list(&mut self) {
-        let fakeid = match self.selected_biz {
-            Some(i) if i < self.search_results.len() => self.search_results[i].fakeid.clone(),
-            _ => return,
-        };
+        // 用户选择的公众号（可选）：用于与登录账号做一致性校验
+        let expected = self.selected_biz.and_then(|i| {
+            self.search_results
+                .get(i)
+                .map(|b| (b.fakeid.clone(), b.nickname.clone()))
+        });
         let start = match self.start_date {
             Some(d) => d,
             None => {
@@ -544,7 +552,7 @@ impl App {
         task::spawn_list_articles(
             self.cfg.cookie.clone(),
             self.cfg.token.clone(),
-            fakeid,
+            expected,
             start,
             end,
             &self.cfg,
@@ -781,6 +789,40 @@ impl App {
             });
         }
 
+        // 当前登录账号（appmsg 只能拉登录账号自己的文章）
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            match &self.own_account {
+                Some((nick, user_name)) => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(120, 220, 120),
+                        format!("当前登录账号：{nick}（{user_name}）"),
+                    );
+                }
+                None => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(240, 180, 80),
+                        "当前登录账号：未知（登录后自动识别）",
+                    );
+                }
+            }
+            if ui.small_button("刷新账号").clicked() && self.cfg.credentials_ready() {
+                task::spawn_fetch_own_account(
+                    self.cfg.cookie.clone(),
+                    self.cfg.token.clone(),
+                    self.tx(),
+                );
+                self.log("正在获取当前登录账号…");
+            }
+        });
+        ui.label(
+            egui::RichText::new(
+                "说明：微信已限制「文章列表」接口只能拉取当前登录账号自己的文章。                 要迁移某个公众号的文章，请用该公众号的运营账号登录。",
+            )
+            .small()
+            .weak(),
+        );
+
         // 时间范围（日历控件，无时分秒）
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -790,10 +832,7 @@ impl App {
             crate::datepick::date_field(ui, "batch_end_date", &mut self.end_date, 150.0);
         });
         ui.horizontal(|ui| {
-            let enabled = self.cfg.credentials_ready()
-                && self.selected_biz.is_some()
-                && !self.busy
-                && !self.listing;
+            let enabled = self.cfg.credentials_ready() && !self.busy && !self.listing;
             if ui
                 .add_enabled(enabled, egui::Button::new("拉取文章列表并批量提取"))
                 .clicked()
@@ -802,7 +841,7 @@ impl App {
             }
             if self.listing {
                 ui.spinner();
-                ui.label("受平台限频影响，每页之间有几秒间隔，请耐心等待…");
+                ui.label("正在获取登录账号与文章列表，请耐心等待…");
             }
         });
     }
