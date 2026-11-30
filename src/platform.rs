@@ -271,6 +271,9 @@ pub fn list_articles(
     on_limited: &dyn Fn(),
 ) -> Result<Vec<ArticleMeta>> {
     let mut out = Vec::new();
+    // 该账号文章的实际时间范围（用于 0 篇时给出可操作提示）
+    let mut seen_newest: Option<i64> = None;
+    let mut seen_oldest: Option<i64> = None;
     let mut begin: i64 = 0;
     let mut page = 0usize;
     let mut freq_retries = 0usize;
@@ -366,6 +369,8 @@ pub fn list_articles(
         for it in items {
             let ts = it["create_time"].as_i64().unwrap_or(0);
             newest_ts = newest_ts.max(ts);
+            seen_newest = Some(seen_newest.map_or(ts, |n: i64| n.max(ts)));
+            seen_oldest = Some(seen_oldest.map_or(ts, |o: i64| o.min(ts)));
             if ts < start_ts {
                 reached_oldest = true;
                 break;
@@ -398,6 +403,26 @@ pub fn list_articles(
         }
         begin += page_size;
         random_delay(delay_min_ms, delay_max_ms);
+    }
+
+    if out.is_empty() {
+        let fmt_ts = |ts: i64| {
+            chrono::DateTime::from_timestamp(ts, 0)
+                .map(|d| {
+                    d.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "未知".to_string())
+        };
+        match (seen_oldest, seen_newest) {
+            (Some(o), Some(n)) => log(format!(
+                "⚠️ 所选时间范围内没有文章：该账号近期文章发布时间约在 {} ~ {}，请调整日期范围后重试。",
+                fmt_ts(o),
+                fmt_ts(n)
+            )),
+            _ => log("⚠️ 所选时间范围内没有文章，请调整时间范围后重试。".to_string()),
+        }
     }
 
     Ok(out)

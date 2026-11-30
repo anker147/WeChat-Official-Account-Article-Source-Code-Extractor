@@ -245,10 +245,13 @@ impl App {
                     self.cfg.rate_limited_at = 0;
                     self.save_cfg();
                 }
-                self.log(format!("时间范围内共 {} 篇文章，开始自动提取…", list.len()));
                 if list.is_empty() {
+                    self.log(
+                        "所选时间范围内没有文章（详见上方日志中的账号文章时间范围），请调整日期后重试。",
+                    );
                     return;
                 }
+                self.log(format!("时间范围内共 {} 篇文章，开始自动提取…", list.len()));
                 let mut pairs = Vec::new();
                 let mut indices = Vec::new();
                 for a in &list {
@@ -1062,11 +1065,18 @@ impl App {
 
     fn ui_batch_links(&mut self, ui: &mut egui::Ui) {
         ui.label("每行一个文章链接：");
-        egui::TextEdit::multiline(&mut self.links_text)
-            .hint_text("https://mp.weixin.qq.com/s/…\nhttps://mp.weixin.qq.com/s/…")
-            .desired_rows(10)
-            .desired_width(f32::INFINITY)
-            .show(ui);
+        // 固定可见高度 + 内部滚动：即使粘贴上百条链接，下方按钮也不会被顶出屏幕
+        egui::ScrollArea::vertical()
+            .id_salt("links_edit_scroll")
+            .max_height(200.0)
+            .show(ui, |ui| {
+                egui::TextEdit::multiline(&mut self.links_text)
+                    .hint_text("https://mp.weixin.qq.com/s/…
+https://mp.weixin.qq.com/s/…")
+                    .desired_rows(8)
+                    .desired_width(f32::INFINITY)
+                    .show(ui);
+            });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui.button("导入链接 txt 文件").clicked() {
