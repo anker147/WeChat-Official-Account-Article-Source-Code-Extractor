@@ -142,15 +142,16 @@ pub fn list_articles(
     delay_min_ms: u64,
     delay_max_ms: u64,
     log: &dyn Fn(String),
+    on_limited: &dyn Fn(),
 ) -> Result<Vec<ArticleMeta>> {
     let mut out = Vec::new();
     let mut begin: i64 = 0;
     let mut page = 0usize;
     let mut freq_retries = 0usize;
     let page_size = 5i64;
-    // 限频重试：递增等待（共约 11 分钟），并在每次重试前刷新 token
-    // （平台限频常与 token 绑定，新 token 有概率立即解除）
-    let retry_waits = [60u64, 120, 180, 300];
+    // 平台 200013 为账号级限频（刷新 token 无效），且急切重试可能续期。
+    // 因此只做 2 次短退避后快速失败，把"等待 30-60 分钟"的决定交给用户。
+    let retry_waits = [60u64, 120];
     let mut token_owned = token.to_string();
 
     log(format!(
@@ -195,9 +196,9 @@ pub fn list_articles(
                 freq_retries += 1;
                 if freq_retries > retry_waits.len() {
                     bail!(
-                        "平台限频持续超过 {} 分钟仍未解除。建议：① 半小时到一小时内不要再在浏览器操作公众号后台；\
-                         ② 在设置页重新登录获取新会话后重试（已获取 {} 篇）",
-                        retry_waits.iter().sum::<u64>() / 60,
+                        "平台限频（账号级，通常持续 30-60 分钟）且重试未能解除。建议：\
+                         ① 立即停止重试，等 30-60 分钟后再拉取（期间频繁重试会续期限频）；\
+                         ② 或在登录窗口换一个微信账号登录公众号平台（限频按操作账号计）。（已获取 {} 篇）",
                         out.len()
                     );
                 }
@@ -206,13 +207,7 @@ pub fn list_articles(
                     "平台限频（ret={ret}），第 {freq_retries}/{} 次退避，等待 {wait} 秒后重试本页…",
                     retry_waits.len()
                 ));
-                // 刷新 token：限频常与 token 绑定，新 token 可能立即解除
-                if let Ok(new_token) = fetch_token(client) {
-                    if new_token != token_owned {
-                        log("已获取新平台 token，用新 token 重试…".to_string());
-                        token_owned = new_token;
-                    }
-                }
+                on_limited();
                 std::thread::sleep(Duration::from_secs(wait));
                 // begin 未前进，page 也未自增——continue 即重试本页。
                 // （此前这里曾写 page -= 1，首页限频时 0-1 发生 usize 回绕，

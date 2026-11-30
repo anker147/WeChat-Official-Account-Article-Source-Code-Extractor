@@ -321,6 +321,8 @@ pub fn spawn_search(cookie: String, token: String, query: String, tx: Sender<Tas
 pub fn spawn_list_articles(cookie: String, token: String, fakeid: String, start: NaiveDate, end: NaiveDate, cfg: &Config, tx: Sender<TaskEvent>) {
     let delay_min = cfg.list_delay_min_ms;
     let delay_max = cfg.list_delay_max_ms;
+    let mut cfg_owned = cfg.clone();
+    let cfg_shared = std::sync::Arc::new(std::sync::Mutex::new(cfg_owned));
     std::thread::spawn(move || {
         let result = (|| -> Result<Vec<platform::ArticleMeta>> {
             let client = crate::net::build_platform_client(&cookie)?;
@@ -345,6 +347,7 @@ pub fn spawn_list_articles(cookie: String, token: String, fakeid: String, start:
                 .map(|dt| dt.timestamp())
                 .unwrap_or(0);
             let tx_log = tx.clone();
+            let tx_limit = tx.clone();
             platform::list_articles(
                 &client,
                 &token,
@@ -355,6 +358,14 @@ pub fn spawn_list_articles(cookie: String, token: String, fakeid: String, start:
                 delay_max,
                 &move |msg| {
                     let _ = tx_log.send(TaskEvent::Log(msg));
+                },
+                &move || {
+                    // 记录限频时间戳并持久化（GUI 在拉取前据此提示冷却期）
+                    let mut c = cfg_shared.lock().unwrap();
+                    c.rate_limited_at = chrono::Utc::now().timestamp();
+                    if let Err(e) = c.save() {
+                        let _ = tx_limit.send(TaskEvent::Log(format!("记录限频状态失败：{e:#}")));
+                    }
                 },
             )
         })();
