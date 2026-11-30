@@ -10,11 +10,14 @@ use serde_json::json;
 use std::io::Write;
 use std::sync::mpsc::Sender;
 use tao::dpi::LogicalSize;
-use tao::event::{Event, StartCause, WindowEvent};
+use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::run_return::EventLoopExtRunReturn;
 use tao::window::WindowBuilder;
 use wry::WebViewBuilder;
+
+/// 轮询信号（事件循环 UserEvent 载荷）
+struct LoginTick;
 
 /// 登录窗口抓到的凭证。
 #[derive(Debug, Clone)]
@@ -27,6 +30,13 @@ pub struct LoginOutcome {
 /// 子进程入口：`--login-window` 参数调用。
 /// 打开登录窗口 → 轮询登录态 → 结果写入 `--result` 指定的文件（同时打印 stdout 兜底）。
 pub fn run_login_window_standalone() {
+    // 调试日志：每次启动清空重写，记录每轮轮询状态（%TEMP%\wx_login_debug.log）
+    let dbg_path = std::env::temp_dir().join("wx_login_debug.log");
+    let _ = std::fs::write(
+        &dbg_path,
+        format!("[start] {}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S")),
+    );
+
     let args: Vec<String> = std::env::args().collect();
     let result_file = args
         .iter()
@@ -152,74 +162,126 @@ fn parse_login_output(output: &str) -> Result<LoginOutcome> {
     Err(anyhow!("登录窗口已关闭，未完成登录，未获取到凭证"))
 }
 
+fn dbg_log(msg: &str) {
+    let dbg_path = std::env::temp_dir().join("wx_login_debug.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&dbg_path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+
 fn run_login_window() -> Result<LoginOutcome> {
-    let mut event_loop = EventLoopBuilder::<()>::new().build();
+    dbg_log("[child] 开始创建事件循环");
+    let mut event_loop = EventLoopBuilder::<LoginTick>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("微信公众号平台登录 —— 登录成功后本窗口自动关闭")
         .with_inner_size(LogicalSize::new(1100.0, 760.0))
         .build(&event_loop)
         .map_err(|e| anyhow!("创建登录窗口失败：{e}"))?;
+    dbg_log("[child] 窗口创建成功");
 
     let webview = WebViewBuilder::new()
         .with_url("https://mp.weixin.qq.com/")
         .build(&window)
         .map_err(|e| anyhow!("创建 WebView 失败（请确认系统已安装 Microsoft Edge WebView2 运行时）：{e}"))?;
+    dbg_log("[child] WebView 创建成功");
 
     let (tx, rx) = std::sync::mpsc::channel::<Result<LoginOutcome>>();
-    let next_poll = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+    let mut poll_count = 0u32;
+
+    // 轮询驱动：tao 的 Windows run_return 是裸消息泵，不派发定时事件也不遵守
+    // WaitUntil，因此用一个独立线程每 1.5 秒通过 EventLoopProxy 发送 UserEvent，
+    // 让轮询在事件循环线程上安全执行（webview 的 COM 对象必须在其创建线程上访问）。
+    let proxy = event_loop.create_proxy();
+    dbg_log("[child] proxy 创建成功，启动 tick 线程");
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let send_result = proxy.send_event(LoginTick);
+        dbg_log(&format!(
+            "[tick] send_event={}",
+            send_result.is_ok()
+        ));
+        if send_result.is_err() {
+            break;
+        }
+    });
 
     event_loop.run_return(move |event, _target, control_flow| {
-        *control_flow = ControlFlow::Wait;
         match event {
+            Event::UserEvent(LoginTick) => {
+                let dbg_path = std::env::temp_dir().join("wx_login_debug.log");
+                if let Ok(mut f) =
+                    std::fs::OpenOptions::new().create(true).append(true).open(&dbg_path)
+                {
+                    use std::io::Write;
+                    let _ = writeln!(f, "[uev] UserEvent 已派发");
+                }
+                match poll_login(&webview, &mut poll_count) {
+                    Ok(Some(outcome)) => {
+                        let _ = tx.send(Ok(outcome));
+                        *control_flow = ControlFlow::Exit;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        *control_flow = ControlFlow::Exit;
+                    }
+                }
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
                 *control_flow = ControlFlow::Exit;
             }
-            Event::NewEvents(cause) => {
-                let due = matches!(
-                    cause,
-                    StartCause::Init | StartCause::ResumeTimeReached { .. }
-                );
-                if due && std::time::Instant::now() >= next_poll {
-                    let next = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-                    match poll_login(&webview) {
-                        Ok(Some(outcome)) => {
-                            let _ = tx.send(Ok(outcome));
-                            *control_flow = ControlFlow::Exit;
-                        }
-                        Ok(None) => {
-                            *control_flow = ControlFlow::WaitUntil(next);
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Err(e));
-                            *control_flow = ControlFlow::Exit;
-                        }
-                    }
-                }
-            }
             _ => {}
         }
+        // run_return 泵模式下 ControlFlow 仅 Exit 有意义，其余保持默认即可
     });
 
     // run_return 返回：要么已发送成功结果，要么窗口被关闭
     match rx.try_recv() {
         Ok(res) => res,
-        Err(_) => Err(anyhow!("登录窗口已关闭，未完成登录，未获取到凭证")),
+        Err(_) => Err(anyhow!(
+            "登录窗口已关闭，未完成登录，未获取到凭证（轮询调试日志：{}）",
+            std::env::temp_dir().join("wx_login_debug.log").display()
+        )),
     }
 }
 
-/// 轮询：页面已登录（cookie 含 slave_sid / slave_user）时抓取凭证。
-fn poll_login(webview: &wry::WebView) -> Result<Option<LoginOutcome>> {
-    let cookies = webview
-        .cookies_for_url("https://mp.weixin.qq.com/")
-        .unwrap_or_default();
+/// 轮询登录态检测（多信号）：
+/// ① Cookie：读取全部 Cookie 并按域过滤 mp.weixin，任一名称含 slave 即视为已登录
+/// ② URL：登录成功后后台页地址为 /cgi-bin/...&token=...，命中也算已登录
+/// 每次轮询把状态追加到 %TEMP%\wx_login_debug.log，便于异常时排查。
+fn poll_login(webview: &wry::WebView, poll_count: &mut u32) -> Result<Option<LoginOutcome>> {
+    *poll_count += 1;
+    let url = webview.url().unwrap_or_default();
 
-    let logged_in = cookies
-        .iter()
-        .any(|c| c.name() == "slave_sid" || c.name() == "slave_user" || c.name() == "slave_ticket");
-    if !logged_in {
+    // 注意：用 cookies_for_url（原生同步接口）；cookies()（全量，走 CDP）会阻塞事件循环
+    let cookies_res = webview.cookies_for_url("https://mp.weixin.qq.com/");
+    let mut cookie_err = String::new();
+    let cookies = match cookies_res {
+        Ok(c) => c,
+        Err(e) => {
+            cookie_err = format!("{e}");
+            Vec::new()
+        }
+    };
+    let names: Vec<String> = cookies.iter().map(|c| c.name().to_string()).collect();
+    let has_login_cookie = names.iter().any(|n| n.contains("slave"));
+    let on_backend = url.contains("/cgi-bin/") && url.contains("token=");
+
+    // 调试日志（每次轮询追加；若自动关闭仍失败，把此文件发来即可定位）
+    let dbg_path = std::env::temp_dir().join("wx_login_debug.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&dbg_path) {
+        use std::io::Write;
+        let _ = writeln!(
+            f,
+            "[poll {poll_count}] url={url} cookies={names:?} cookie_err={cookie_err:?} byCookie={has_login_cookie} byUrl={on_backend}"
+        );
+    }
+
+    if !(has_login_cookie || on_backend) {
         return Ok(None);
     }
 
@@ -228,9 +290,11 @@ fn poll_login(webview: &wry::WebView) -> Result<Option<LoginOutcome>> {
         .map(|c| format!("{}={}", c.name(), c.value()))
         .collect::<Vec<_>>()
         .join("; ");
-
-    let url = webview.url().unwrap_or_default();
     let token = crate::platform::extract_token_from_url(&url).unwrap_or_default();
+
+    if cookie_str.is_empty() && token.is_empty() {
+        return Ok(None);
+    }
 
     Ok(Some(LoginOutcome {
         cookie: cookie_str,

@@ -1,6 +1,6 @@
 [package]
 name = "wx-article-extractor"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 description = "微信公众号推文正文源码提取工具（黑龙江外国语学院信息工程学院官网迁移用）"
 
