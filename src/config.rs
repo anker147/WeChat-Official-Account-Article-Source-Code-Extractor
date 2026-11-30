@@ -100,8 +100,8 @@ impl Default for Config {
             list_delay_max_ms: 6000,
             cookie: String::new(),
             token: String::new(),
-            extract_delay_min_ms: 1000,
-            extract_delay_max_ms: 2500,
+            extract_delay_min_ms: 300,
+            extract_delay_max_ms: 800,
             rate_limited_at: 0,
         }
     }
@@ -157,7 +157,15 @@ impl Config {
         let path = Self::config_path();
         match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<Config>(&text) {
-                Ok(cfg) => cfg,
+                Ok(mut cfg) => {
+                    // 旧默认 1000~2500ms 偏保守：批量上百篇时纯等待就占几分钟。
+                    // 识别到旧默认值则自动下调（用户自定义过的不动）。
+                    if cfg.extract_delay_min_ms == 1000 && cfg.extract_delay_max_ms == 2500 {
+                        cfg.extract_delay_min_ms = 300;
+                        cfg.extract_delay_max_ms = 800;
+                    }
+                    cfg
+                }
                 Err(e) => {
                     eprintln!("配置文件解析失败（{e}），使用默认设置");
                     Config::default()

@@ -8,7 +8,6 @@ use anyhow::{Context, Result};
 use docx_rs::{AlignmentType, Docx, Pic, Run};
 use regex::Regex;
 use scraper::{ElementRef, Html, Node};
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 /// 展平后的内容项。
@@ -229,16 +228,37 @@ fn display_size(w: u32, h: u32, cap_px: u32) -> (u32, u32) {
 /// 注意：不使用 docx-rs 的 `Pic::new`（内部对非法图片会 panic，导致整批任务卡死），
 /// 这里任何解码失败都返回 None，由调用方计入"跳过"。
 fn make_pic(bytes: &[u8], cap_px: u32) -> Option<Pic> {
+    // 快路径：原图就是 PNG → 直接使用原字节（不解码、不重编码，省掉最大的一块 CPU）
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) && bytes.len() > 24 {
+        let nw = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let nh = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        let (w, h) = display_size(nw, nh, cap_px);
+        return Some(Pic::new_with_dimensions(bytes.to_vec(), w, h));
+    }
+    // 其他格式（jpg/gif/webp）：解码后以"快速压缩"重编码为 PNG
     let img = image::load_from_memory(bytes).ok()?;
     let (nw, nh) = image::GenericImageView::dimensions(&img);
     let (w, h) = display_size(nw, nh, cap_px);
+    let rgba = img.to_rgba8();
     let mut png = Vec::new();
-    let mut cursor = Cursor::new(&mut png);
-    img.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut png,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::NoFilter,
+    );
+    use image::ImageEncoder;
+    encoder
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
     Some(Pic::new_with_dimensions(png, w, h))
 }
 
-const IMG_CONCURRENCY: usize = 4;
+const IMG_CONCURRENCY: usize = 6;
 
 fn realize(items: &[Item], _client: &reqwest::blocking::Client, cap_px: u32) -> Result<(Vec<ReadyItem>, usize)> {
     // 图片下载用独立轻量客户端：单次尝试（不重试）、20 秒超时，坏 URL 快速跳过
@@ -466,12 +486,12 @@ mod tests {
 
     #[test]
     fn build_docx_with_image() {
-        // 用 image crate 生成一张 2x1 PNG，验证图片可嵌入
+        // 用 image crate 生成一张 2x1 PNG，验证图片可嵌入（走 make_pic 安全路径）
         let img = image::DynamicImage::new_rgb8(2, 1);
-        let mut buf = Cursor::new(Vec::new());
+        let mut buf = std::io::Cursor::new(Vec::new());
         img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
         let bytes = buf.into_inner();
-        let pic = Pic::new(&bytes).size(9525, 4762);
+        let pic = make_pic(&bytes, 500).expect("PNG 应能转换为 docx 图片");
         let items = vec![ReadyItem::Text("带图段落前的文字。".to_string()), ReadyItem::Image(pic)];
         let path = std::env::temp_dir().join(format!("wx_docx_img_{}.docx", std::process::id()));
         build_docx_file("图文测试", items, &path).unwrap();
@@ -544,5 +564,23 @@ mod thin_bar_tests {
                 Item::Image("https://mmbiz.qpic.cn/normal.jpg".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn make_pic_rejects_non_image() {
+        // 非图片内容必须返回 None（而不是 panic），这是批量卡死的原根因
+        assert!(make_pic(b"<html>error page</html>", 500).is_none());
+        assert!(make_pic(&[0u8; 100], 500).is_none());
+    }
+
+    #[test]
+    fn make_pic_png_fast_path() {
+        let img = image::DynamicImage::new_rgb8(4, 2);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        let bytes = buf.into_inner();
+        let pic = make_pic(&bytes, 500).expect("PNG 快路径应成功");
+        // 仅验证可构造（尺寸断言依赖内部字段，不做）
+        drop(pic);
     }
 }

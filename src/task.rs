@@ -173,8 +173,11 @@ pub fn spawn_extract(
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel2 = cancel.clone();
     std::thread::spawn(move || {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
         let total = items.len();
-        let (mut done, mut failed) = (0usize, 0usize);
         let _ = tx.send(TaskEvent::Log(format!("开始提取，共 {total} 篇")));
         let client = match crate::net::build_client() {
             Ok(c) => c,
@@ -185,64 +188,108 @@ pub fn spawn_extract(
             }
         };
 
-        for (i, (task_idx, url)) in items.into_iter().enumerate() {
-            if cancel2.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = tx.send(TaskEvent::Finished { cancelled: true });
-                return;
-            }
-            let _ = tx.send(TaskEvent::ItemUpdate {
-                index: task_idx,
-                item: TaskItem {
-                    url: url.clone(),
-                    title: None,
-                    status: TaskStatus::Fetching,
-                    path: None,
-                    error: None,
-                    finished_at: None,
-                },
-            });
+        // 文章级并行：2 个 worker 从共享队列取任务（网络等待与图片处理重叠执行）
+        let queue = Mutex::new(VecDeque::from(items));
+        let done = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+        let processed = AtomicUsize::new(0);
+        let cancelled_any = std::sync::atomic::AtomicBool::new(false);
 
-            // 单篇处理包在 catch_unwind 里：任何库级 panic 只让本篇失败，批量继续
-            let (item, ok) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                process_one(&client, &url, &job, &tx, i + 1, total)
-            })) {
-                Ok(r) => r,
-                Err(payload) => {
-                    let msg = panic_message(&payload);
-                    let _ = tx.send(TaskEvent::Log(format!(
-                        "[{}/{}] ❌ 内部错误（已跳过该篇）：{msg}",
-                        i + 1,
-                        total
-                    )));
-                    (
-                        TaskItem {
+        let workers = 2usize.min(total.max(1));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let queue_ref = &queue;
+                let done_ref = &done;
+                let failed_ref = &failed;
+                let processed_ref = &processed;
+                let cancelled_ref = &cancelled_any;
+                let cancel_ref = &cancel2;
+                let tx_ref = &tx;
+                let client_ref = &client;
+                let job_ref = &job;
+
+                scope.spawn(move || loop {
+                    if cancel_ref.load(Ordering::Relaxed) {
+                        cancelled_ref.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let next = queue_ref.lock().unwrap().pop_front();
+                    let Some((task_idx, url)) = next else { break };
+
+                    let seq = processed_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = tx_ref.send(TaskEvent::ItemUpdate {
+                        index: task_idx,
+                        item: TaskItem {
                             url: url.clone(),
                             title: None,
-                            status: TaskStatus::Failed,
+                            status: TaskStatus::Fetching,
                             path: None,
-                            error: Some(format!("内部错误：{msg}")),
-                            finished_at: Some(now_string()),
+                            error: None,
+                            finished_at: None,
                         },
-                        false,
-                    )
-                }
-            };
-            if ok {
-                done += 1;
-            } else {
-                failed += 1;
-            }
-            let _ = tx.send(TaskEvent::ItemUpdate { index: task_idx, item });
-            let _ = tx.send(TaskEvent::Progress { done, failed, total });
+                    });
 
-            if i + 1 < total {
-                random_delay(job.delay_min_ms, job.delay_max_ms);
+                    // 单篇处理包在 catch_unwind 里：任何库级 panic 只让本篇失败，批量继续
+                    let (item, ok) = match std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            process_one(client_ref, &url, job_ref, tx_ref, seq, total)
+                        }),
+                    ) {
+                        Ok(r) => r,
+                        Err(payload) => {
+                            let msg = panic_message(&payload);
+                            let _ = tx_ref.send(TaskEvent::Log(format!(
+                                "[{seq}/{total}] ❌ 内部错误（已跳过该篇）：{msg}"
+                            )));
+                            (
+                                TaskItem {
+                                    url: url.clone(),
+                                    title: None,
+                                    status: TaskStatus::Failed,
+                                    path: None,
+                                    error: Some(format!("内部错误：{msg}")),
+                                    finished_at: Some(now_string()),
+                                },
+                                false,
+                            )
+                        }
+                    };
+                    if ok {
+                        done_ref.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        failed_ref.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = tx_ref.send(TaskEvent::ItemUpdate { index: task_idx, item });
+                    let _ = tx_ref.send(TaskEvent::Progress {
+                        done: done_ref.load(Ordering::Relaxed),
+                        failed: failed_ref.load(Ordering::Relaxed),
+                        total,
+                    });
+
+                    // 仍有待处理任务时才间隔（两者并行，互不阻塞太久）
+                    if !queue_ref.lock().unwrap().is_empty() {
+                        random_delay(
+                            job_ref.delay_min_ms.min(400),
+                            job_ref.delay_max_ms.min(800),
+                        );
+                    }
+                });
             }
+        });
+
+        let d = done.load(Ordering::Relaxed);
+        let f = failed.load(Ordering::Relaxed);
+        if cancelled_any.load(Ordering::Relaxed) {
+            let _ = tx.send(TaskEvent::Log(format!(
+                "已取消：完成 {d} 篇，失败 {f} 篇"
+            )));
+            let _ = tx.send(TaskEvent::Finished { cancelled: true });
+        } else {
+            let _ = tx.send(TaskEvent::Log(format!(
+                "提取结束：成功 {d} 篇，失败 {f} 篇"
+            )));
+            let _ = tx.send(TaskEvent::Finished { cancelled: false });
         }
-        let _ = tx.send(TaskEvent::Log(format!(
-            "提取结束：成功 {done} 篇，失败 {failed} 篇"
-        )));
-        let _ = tx.send(TaskEvent::Finished { cancelled: false });
     });
     cancel
 }
