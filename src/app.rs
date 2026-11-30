@@ -52,6 +52,12 @@ pub struct App {
     end_date: Option<NaiveDate>,
     /// 当前登录账号身份：(昵称, user_name)。appmsg 只能拉登录账号自己的文章。
     own_account: Option<(String, String)>,
+    /// 已保存的账号列表（免扫码切换）
+    accounts: Vec<crate::accounts::SavedAccount>,
+    /// 账号管理弹窗是否打开
+    account_dialog_open: bool,
+    /// 正在验证中的账号 user_name
+    switch_checking: Option<String>,
 
     // 批量（链接模式）
     links_text: String,
@@ -112,6 +118,9 @@ impl App {
             start_date: None,
             end_date: None,
             own_account: None,
+            accounts: crate::accounts::load_accounts(),
+            account_dialog_open: false,
+            switch_checking: None,
             links_text: String::new(),
             tasks: crate::task::load_history(),
             active_run: None,
@@ -262,7 +271,43 @@ impl App {
                 self.log(format!("拉取文章列表失败：{e}"));
             }
             TaskEvent::OwnAccount { nick_name, user_name } => {
-                self.own_account = Some((nick_name, user_name));
+                self.own_account = Some((nick_name.clone(), user_name.clone()));
+                // 当前凭证可用 → 记入账号列表（免扫码切换）
+                if self.cfg.credentials_ready() {
+                    crate::accounts::upsert(
+                        &mut self.accounts,
+                        crate::accounts::SavedAccount {
+                            nick_name,
+                            user_name,
+                            cookie: self.cfg.cookie.clone(),
+                            token: self.cfg.token.clone(),
+                            saved_at: crate::accounts::now_ts(),
+                            last_failed_at: 0,
+                        },
+                    );
+                    self.persist_accounts();
+                }
+            }
+            TaskEvent::SwitchCheck { user_name, result } => {
+                self.switch_checking = None;
+                match result {
+                    Ok(acc) => {
+                        self.log(format!(
+                            "✅ 账号「{}」会话有效，已切换（无需扫码）",
+                            acc.nick_name
+                        ));
+                        crate::accounts::upsert(&mut self.accounts, acc.clone());
+                        self.persist_accounts();
+                        self.apply_account_switch(acc);
+                    }
+                    Err(e) => {
+                        self.log(format!("⚠️ 账号切换失败（可能需要重新扫码）：{e}"));
+                        if let Some(a) = self.accounts.iter_mut().find(|a| a.user_name == user_name) {
+                            a.last_failed_at = crate::accounts::now_ts();
+                        }
+                        self.persist_accounts();
+                    }
+                }
             }
             TaskEvent::ItemUpdate { index, item } => {
                 if index < self.tasks.len() {
@@ -498,6 +543,164 @@ impl App {
         self.busy = true;
     }
 
+    fn persist_accounts(&mut self) {
+        if let Err(e) = crate::accounts::save_accounts(&self.accounts) {
+            self.log(format!("保存账号列表失败：{e:#}"));
+        }
+    }
+
+    /// 打开账号管理弹窗：先把当前账号记入列表，再展示可切换的账号。
+    fn open_account_manager(&mut self) {
+        // 当前账号进入列表（需已知身份；未知则后台取一次，取到后自动入库）
+        if self.cfg.credentials_ready() {
+            if let Some((nick, user)) = self.own_account.clone() {
+                crate::accounts::upsert(
+                    &mut self.accounts,
+                    crate::accounts::SavedAccount {
+                        nick_name: nick,
+                        user_name: user,
+                        cookie: self.cfg.cookie.clone(),
+                        token: self.cfg.token.clone(),
+                        saved_at: crate::accounts::now_ts(),
+                        last_failed_at: 0,
+                    },
+                );
+                self.persist_accounts();
+            } else {
+                task::spawn_fetch_own_account(
+                    self.cfg.cookie.clone(),
+                    self.cfg.token.clone(),
+                    self.tx(),
+                );
+            }
+        }
+        self.account_dialog_open = true;
+    }
+
+    /// 应用账号切换：直接替换凭证（不打开浏览器、不扫码）。
+    fn apply_account_switch(&mut self, acc: crate::accounts::SavedAccount) {
+        self.cfg.cookie = acc.cookie.clone();
+        self.cfg.token = acc.token.clone();
+        self.cfg.rate_limited_at = 0;
+        self.own_account = Some((acc.nick_name.clone(), acc.user_name.clone()));
+        self.save_cfg();
+        self.account_dialog_open = false;
+        self.log(format!(
+            "已切换到账号：{}（{}）",
+            acc.nick_name, acc.user_name
+        ));
+    }
+
+    /// 账号管理弹窗：免扫码切换已保存账号 / 扫码登录新账号。
+    fn ui_account_dialog(&mut self, ctx: &egui::Context) {
+        if !self.account_dialog_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new(egui::RichText::new("登录账号管理").strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(560.0);
+                ui.label(
+                    egui::RichText::new(
+                        "已保存的账号可直接切换（会先验证会话，有效则无需扫码）。",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(6.0);
+
+                if self.accounts.is_empty() {
+                    ui.label("（暂无已保存账号，请先扫码登录）");
+                }
+
+                let accounts = self.accounts.clone();
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    for acc in &accounts {
+                        ui.horizontal(|ui| {
+                            let is_current = self
+                                .own_account
+                                .as_ref()
+                                .map(|(_, u)| u == &acc.user_name)
+                                .unwrap_or(false);
+                            let status = if is_current {
+                                egui::RichText::new("（当前）")
+                                    .color(egui::Color32::from_rgb(120, 220, 120))
+                            } else if acc.is_marked_expired() {
+                                egui::RichText::new("（可能已过期）")
+                                    .color(egui::Color32::from_rgb(240, 180, 80))
+                            } else {
+                                egui::RichText::new("（已保存）").weak()
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("{}（{}）", acc.nick_name, acc.user_name))
+                                    .strong(),
+                            );
+                            ui.label(status);
+                            let checking = self
+                                .switch_checking
+                                .as_deref()
+                                .map(|u| u == acc.user_name)
+                                .unwrap_or(false);
+                            if ui
+                                .add_enabled(
+                                    !is_current && !checking,
+                                    egui::Button::new(if checking { "验证中…" } else { "切换" }),
+                                )
+                                .clicked()
+                            {
+                                self.switch_checking = Some(acc.user_name.clone());
+                                self.log(format!(
+                                    "正在验证账号「{}」的会话…",
+                                    acc.nick_name
+                                ));
+                                task::spawn_switch_check(acc.clone(), self.tx());
+                            }
+                            if ui
+                                .add_enabled(!is_current, egui::Button::new("删除"))
+                                .clicked()
+                            {
+                                let user = acc.user_name.clone();
+                                crate::accounts::remove(&mut self.accounts, &user);
+                                self.persist_accounts();
+                                self.log(format!("已从列表删除账号：{user}"));
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.login_pending,
+                            egui::Button::new("扫码登录新账号"),
+                        )
+                        .on_hover_text("清空当前凭证与浏览器登录态，打开登录窗口扫码")
+                        .clicked()
+                    {
+                        self.account_dialog_open = false;
+                        self.switch_account();
+                    }
+                    if self.login_pending {
+                        ui.spinner();
+                    }
+                    ui.label(
+                        egui::RichText::new("凭证以明文保存在安装目录 accounts.json，请勿分享")
+                            .small()
+                            .weak(),
+                    );
+                });
+            });
+        if !open {
+            self.account_dialog_open = false;
+        }
+    }
+
     /// 更换登录账号：清空凭证 + 清除浏览器登录态 + 打开登录窗口。
     fn switch_account(&mut self) {
         if self.login_pending {
@@ -656,6 +859,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
         self.ui_update_dialog(ctx);
+        self.ui_account_dialog(ctx);
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -783,7 +987,8 @@ impl App {
                 .clicked()
             {
                 if has_creds {
-                    self.switch_account();
+                    // 打开账号管理：可直接切换已保存账号（免扫码），也可扫码登录新账号
+                    self.open_account_manager();
                 } else {
                     self.start_login();
                 }

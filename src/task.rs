@@ -114,6 +114,8 @@ pub enum TaskEvent {
     ListFailed(String),
     /// 当前登录账号身份（昵称 + user_name）
     OwnAccount { nick_name: String, user_name: String },
+    /// 切换账号时的有效性验证结果
+    SwitchCheck { user_name: String, result: std::result::Result<crate::accounts::SavedAccount, String> },
     /// 单个任务状态更新
     ItemUpdate { index: usize, item: TaskItem },
     Progress { done: usize, failed: usize, total: usize },
@@ -423,6 +425,32 @@ pub fn spawn_list_articles(
                 let _ = tx.send(TaskEvent::ListFailed(format!("{e:#}")));
             }
         }
+    });
+}
+
+/// 后台验证一个已保存账号的会话是否仍然有效（切换账号用）。
+/// 有效则返回刷新过 token 的账号信息；无效则返回错误说明。
+pub fn spawn_switch_check(account: crate::accounts::SavedAccount, tx: Sender<TaskEvent>) {
+    let user_name = account.user_name.clone();
+    std::thread::spawn(move || {
+        let result = (|| -> Result<crate::accounts::SavedAccount> {
+            let client = crate::net::build_platform_client(&account.cookie)?;
+            // 先取最新 token（跟随重定向；Cookie 失效会失败）
+            let token = crate::platform::fetch_token(&client)?;
+            // 再用该 token 验证能否取到账号身份（进一步确认会话有效）
+            let own = crate::platform::fetch_own_account(&client, &token)?;
+            let mut refreshed = account;
+            refreshed.token = token;
+            refreshed.nick_name = own.nick_name;
+            refreshed.user_name = own.user_name;
+            refreshed.saved_at = crate::accounts::now_ts();
+            refreshed.last_failed_at = 0;
+            Ok(refreshed)
+        })();
+        let _ = tx.send(TaskEvent::SwitchCheck {
+            user_name,
+            result: result.map_err(|e| format!("{e:#}")),
+        });
     });
 }
 

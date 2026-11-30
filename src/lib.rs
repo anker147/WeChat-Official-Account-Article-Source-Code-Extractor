@@ -8,6 +8,7 @@
 //! * [`app`] —— egui 图形界面
 //! * [`config`] / [`fsio`] / [`net`] —— 设置、文件输出、HTTP
 
+pub mod accounts;
 pub mod app;
 pub mod config;
 pub mod datepick;
