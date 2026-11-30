@@ -414,6 +414,8 @@ pub fn export_docx(
     let path = fsio::dedup_path(out_dir, &base, "docx")?;
     build_docx_file(title, ready, &path)
         .with_context(|| format!("写入 Word 失败：{}", path.display()))?;
+    // 记入持久化导出索引（用于精确迁移与启动校验）
+    crate::export_index::record(&path);
     Ok((path, skipped))
 }
 

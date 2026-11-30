@@ -67,6 +67,8 @@ pub fn write_article_txt(
     };
     std::fs::write(&path, &bytes)
         .with_context(|| format!("写入文件失败：{}", path.display()))?;
+    // 记入持久化导出索引（用于精确迁移与启动校验）
+    crate::export_index::record(&path);
     Ok(path)
 }
 
@@ -112,12 +114,14 @@ pub fn count_exported_files(dir: &Path) -> usize {
     }
 }
 
-/// 把旧输出目录中的导出文件（仅 .txt / .docx，仅顶层）迁移到新目录。
+/// 把旧输出目录中**由本工具导出过**的文件迁移到新目录。
+/// `allowed`：允许迁移的具体文件（来自持久化导出索引），不在其中的文件一律不动——
+/// 即使它恰好是 txt/docx（例如用户自己放在该目录的文档）。
 /// 重名自动避让；跨盘（rename 失败）自动改为复制后删除。
-/// 返回已迁移的 (旧路径, 新路径) 列表，供调用方同步更新提取记录。
-pub fn migrate_exported_files(
+pub fn migrate_indexed_files(
     old_dir: &Path,
     new_dir: &Path,
+    allowed: &std::collections::HashSet<PathBuf>,
 ) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
     let mut moved = Vec::new();
     if !old_dir.exists() || old_dir == new_dir {
@@ -132,7 +136,15 @@ pub fn migrate_exported_files(
     for entry in entries.flatten() {
         let src_path = entry.path();
         if !is_exported_file(&src_path) {
-            continue; // 只迁移导出的 txt/docx，其他文件不动
+            continue; // 只迁移 txt/docx
+        }
+        // 必须属于"本工具导出索引"中的文件，避免误动用户自己的文档
+        let key = src_path.display().to_string().to_lowercase();
+        let tracked = allowed
+            .iter()
+            .any(|p| p.display().to_string().to_lowercase() == key);
+        if !tracked {
+            continue;
         }
         let name = match src_path.file_name().and_then(|n| n.to_str()) {
             Some(n) => n.to_string(),
@@ -175,8 +187,14 @@ mod migrate_tests {
         touch(&old, "app.js", "j"); // 不应迁移
         touch(&old, "note.md", "m"); // 不应迁移
 
-        let moved = migrate_exported_files(&old, &new).unwrap();
-        assert_eq!(moved.len(), 2, "只应迁移 txt/docx");
+        let allowed: std::collections::HashSet<PathBuf> = vec![
+            old.join("文章一.txt"),
+            old.join("文章二.docx"),
+        ]
+        .into_iter()
+        .collect();
+        let moved = migrate_indexed_files(&old, &new, &allowed).unwrap();
+        assert_eq!(moved.len(), 2, "只应迁移索引中的 txt/docx");
         assert!(new.join("文章一.txt").exists());
         assert!(new.join("文章二.docx").exists());
         assert!(!new.join("app.js").exists());
@@ -195,7 +213,9 @@ mod migrate_tests {
         touch(&old, "同名.txt", "old-content");
         touch(&new, "同名.txt", "existing");
 
-        let moved = migrate_exported_files(&old, &new).unwrap();
+        let allowed: std::collections::HashSet<PathBuf> =
+            vec![old.join("同名.txt")].into_iter().collect();
+        let moved = migrate_indexed_files(&old, &new, &allowed).unwrap();
         assert_eq!(moved.len(), 1);
         // 原文件保留，新文件以 (2) 命名
         assert_eq!(
@@ -214,6 +234,26 @@ mod migrate_tests {
         touch(&base, "b.docx", "");
         touch(&base, "c.js", "");
         assert_eq!(count_exported_files(&base), 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ignores_unindexed_files() {
+        // 目录里有用户自己的 txt，但不在索引中 → 不迁移
+        let base = std::env::temp_dir().join(format!("wx_mig_u_{}", std::process::id()));
+        let old = base.join("old");
+        let new = base.join("new");
+        touch(&old, "导出文章.txt", "ours");
+        touch(&old, "用户自己的备忘.txt", "user");
+
+        let allowed: std::collections::HashSet<PathBuf> =
+            vec![old.join("导出文章.txt")].into_iter().collect();
+        let moved = migrate_indexed_files(&old, &new, &allowed).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert!(new.join("导出文章.txt").exists());
+        assert!(!new.join("用户自己的备忘.txt").exists(), "未索引文件不应被迁移");
+        assert!(old.join("用户自己的备忘.txt").exists(), "未索引文件应原地保留");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

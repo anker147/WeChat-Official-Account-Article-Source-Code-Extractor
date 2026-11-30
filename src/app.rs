@@ -106,6 +106,18 @@ impl App {
         let cfg = Config::load();
         let initial_output_dir = cfg.output_dir.clone();
         let (tx, rx) = channel();
+        // 启动时后台校验导出索引（按目录批量扫描，清理已不存在的文件记录）
+        {
+            let tx_idx = tx.clone();
+            std::thread::spawn(move || {
+                let removed = crate::export_index::validate();
+                if removed > 0 {
+                    let _ = tx_idx.send(TaskEvent::Log(format!(
+                        "已清理 {removed} 条失效的导出记录（对应文件已不存在）"
+                    )));
+                }
+            });
+        }
         // 启动时静默检查更新（有新版本时写日志提醒）
         {
             let tx2 = tx.clone();
@@ -189,7 +201,11 @@ impl App {
         if cur.is_empty() || old.is_empty() || new_path == old_path {
             return;
         }
-        let count = crate::fsio::count_exported_files(&old_path);
+        // 只统计"本工具导出过"的文件（持久化索引），而不是目录里所有 txt/docx
+        let count = crate::export_index::files_in_dir(&old_path)
+            .into_iter()
+            .filter(|p| p.is_file())
+            .count();
         if count > 0 {
             self.log(format!(
                 "输出目录已更改为：{cur}（旧目录中有 {count} 个导出文件）"
@@ -204,10 +220,14 @@ impl App {
     fn run_migration(&mut self, old_dir: String, new_dir: String) {
         let old_p = std::path::PathBuf::from(&old_dir);
         let new_p = std::path::PathBuf::from(&new_dir);
-        match crate::fsio::migrate_exported_files(&old_p, &new_p) {
+        let allowed: std::collections::HashSet<std::path::PathBuf> =
+            crate::export_index::files_in_dir(&old_p).into_iter().collect();
+        match crate::fsio::migrate_indexed_files(&old_p, &new_p, &allowed) {
             Ok(moved) => {
                 let mut updated = 0usize;
                 for (o, n) in &moved {
+                    // 同步持久化导出索引
+                    crate::export_index::replace_path(o, n);
                     let os = o.display().to_string();
                     let ns = n.display().to_string();
                     for t in self.tasks.iter_mut() {
@@ -248,7 +268,14 @@ impl App {
                 ui.monospace(format!("新目录：{new_dir}"));
                 ui.add_space(6.0);
                 ui.label(
-                    "是否把旧目录中已导出的文件（.txt / .docx）迁移到新目录？                     （其他类型文件不会被移动）",
+                    "是否把旧目录中**本工具导出过**的文件迁移到新目录？",
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "只迁移导出索引中记录的文件；目录里的其他文档、图片、脚本等一律不动。",
+                    )
+                    .small()
+                    .weak(),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -480,6 +507,8 @@ impl App {
                 self.busy = false;
                 self.active_run = None;
                 self.cancel = None;
+                // 批量结束，把导出索引立即落盘
+                crate::export_index::flush();
             }
             TaskEvent::UpdateCheckDone(result) => match result {
                 Ok(Some(info)) => {
