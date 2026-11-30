@@ -17,11 +17,11 @@ InstallDir "$LOCALAPPDATA\Programs\WxArticleExtractor"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
-VIProductVersion "0.1.19.0"
+VIProductVersion "0.1.20.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APPNAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APPNAME} 安装程序"
-VIAddVersionKey /LANG=2052 "FileVersion" "0.1.19"
-VIAddVersionKey /LANG=2052 "ProductVersion" "0.1.19"
+VIAddVersionKey /LANG=2052 "FileVersion" "0.1.20"
+VIAddVersionKey /LANG=2052 "ProductVersion" "0.1.20"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "黑龙江外国语学院信息工程学院"
 
 ; 中文安装向导（MUI2）：目录选择/安装/卸载页与按钮全部为简体中文

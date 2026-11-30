@@ -497,6 +497,26 @@ impl App {
         self.busy = true;
     }
 
+    /// 更换登录账号：清空凭证 + 清除浏览器登录态 + 打开登录窗口。
+    fn switch_account(&mut self) {
+        if self.login_pending {
+            return;
+        }
+        // 1) 清空凭证
+        self.cfg.cookie.clear();
+        self.cfg.token.clear();
+        self.cfg.rate_limited_at = 0;
+        self.own_account = None;
+        self.save_cfg();
+        // 2) 清除浏览器登录态（登录子进程启动时也会清一次，这里提前做以便尽快反馈）
+        if let Err(e) = crate::login::clear_browser_session() {
+            self.log(format!("⚠️ 清除浏览器登录态失败：{e:#}"));
+        }
+        self.log("已清空凭证与浏览器登录态，正在打开登录窗口，请扫码登录新账号…");
+        // 3) 打开登录窗口（子进程带 --fresh，保证是全新扫码页）
+        self.start_login();
+    }
+
     fn start_login(&mut self) {
         if self.login_pending {
             return;
@@ -739,6 +759,32 @@ impl App {
     }
 
     fn ui_batch_platform(&mut self, ui: &mut egui::Ui) {
+        // 顶部：更换登录账号（一键 = 清空凭证 + 清除浏览器登录态 + 打开登录窗口）
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.login_pending,
+                    egui::Button::new(
+                        egui::RichText::new("🔄 更换登录账号").strong(),
+                    ),
+                )
+                .on_hover_text("清空当前凭证与浏览器登录态，并打开登录窗口扫码登录新账号")
+                .clicked()
+            {
+                self.switch_account();
+            }
+            if self.login_pending {
+                ui.spinner();
+                ui.label("登录窗口已打开，请扫码登录…");
+            } else {
+                ui.label(
+                    egui::RichText::new("要迁移哪个公众号的文章，就用该公众号的运营账号登录")
+                        .small()
+                        .weak(),
+                );
+            }
+        });
+
         // 凭证状态
         ui.horizontal(|ui| {
             if self.cfg.credentials_ready() {
@@ -748,9 +794,6 @@ impl App {
             }
             if ui.small_button("打开登录窗口自动抓取").clicked() {
                 self.start_login();
-            }
-            if self.login_pending {
-                ui.spinner();
             }
         });
 
@@ -935,7 +978,9 @@ impl App {
                     ui.end_row();
                     // 最新记录显示在最上面
                     for (i, t) in tasks.iter().enumerate().rev() {
-                        ui.label(t.title.clone().unwrap_or_else(|| t.url.clone()));
+                        let full_title = t.title.clone().unwrap_or_else(|| t.url.clone());
+                        ui.label(truncate_title(&full_title, 26))
+                            .on_hover_text(&full_title);
                         let (color, text) = match t.status {
                             TaskStatus::Pending => (egui::Color32::GRAY, t.status.label()),
                             TaskStatus::Fetching => (egui::Color32::YELLOW, t.status.label()),
@@ -1349,4 +1394,14 @@ fn download_progress_text(progress: Option<(u64, u64, usize)>) -> String {
         ),
         None => "正在准备下载…".to_string(),
     }
+}
+
+/// 截断过长文本（按字符计，CJK 算 1 个），超出部分以 … 结尾。
+fn truncate_title(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max_chars).collect();
+    format!("{head}…")
 }
