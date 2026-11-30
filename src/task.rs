@@ -118,6 +118,8 @@ pub enum TaskEvent {
     SwitchCheck { user_name: String, result: std::result::Result<crate::accounts::SavedAccount, String> },
     /// 单个任务状态更新
     ItemUpdate { index: usize, item: TaskItem },
+    /// 当前文章的实时阶段进度（0.0~1.0）与阶段描述
+    ItemStage { index: usize, stage: String, frac: f32 },
     Progress { done: usize, failed: usize, total: usize },
     Finished { cancelled: bool },
     /// 更新检查结果：Ok(Some(info))=有新版本；Ok(None)=已是最新
@@ -229,10 +231,18 @@ pub fn spawn_extract(
                         },
                     });
 
+                    // 阶段进度上报（同一篇文章的实时进度）
+                    let stage = |label: &str, frac: f32| {
+                        let _ = tx_ref.send(TaskEvent::ItemStage {
+                            index: task_idx,
+                            stage: label.to_string(),
+                            frac,
+                        });
+                    };
                     // 单篇处理包在 catch_unwind 里：任何库级 panic 只让本篇失败，批量继续
                     let (item, ok) = match std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
-                            process_one(client_ref, &url, job_ref, tx_ref, seq, total)
+                            process_one(client_ref, &url, job_ref, tx_ref, seq, total, &stage)
                         }),
                     ) {
                         Ok(r) => r,
@@ -547,7 +557,9 @@ fn process_one(
     tx: &Sender<TaskEvent>,
     seq: usize,
     total: usize,
+    stage: &(dyn Fn(&str, f32) + Sync),
 ) -> (TaskItem, bool) {
+    stage("抓取并解析页面…", 0.05);
     let extracted = match extract::fetch_and_extract(client, url, &job.rules) {
         Ok(e) => e,
         Err(e) => {
@@ -569,6 +581,7 @@ fn process_one(
         }
     };
 
+    stage("处理正文与图片…", 0.30);
     let save_result = if job.doc_mode {
         crate::docx_export::export_docx(
             client,
@@ -576,6 +589,13 @@ fn process_one(
             &extracted.content_html,
             &job.output_dir,
             job.rules.img_max_width_px,
+            &|done_imgs: usize, total_imgs: usize| {
+                let frac = 0.30 + 0.60 * (done_imgs as f32 / total_imgs.max(1) as f32);
+                stage(
+                    &format!("下载图片 {done_imgs}/{total_imgs}…"),
+                    frac.min(0.90),
+                );
+            },
         )
         .map(|(path, skipped)| {
             if skipped > 0 {
@@ -586,6 +606,7 @@ fn process_one(
             path
         })
     } else {
+        stage("写入 txt 文件…", 0.80);
         fsio::write_article_txt(
             &job.output_dir,
             &extracted.title,
@@ -596,6 +617,7 @@ fn process_one(
 
     match save_result {
         Ok(path) => {
+            stage("完成", 1.0);
             let _ = tx.send(TaskEvent::Log(format!(
                 "[{}/{}] ✅ 已保存：{}",
                 seq,

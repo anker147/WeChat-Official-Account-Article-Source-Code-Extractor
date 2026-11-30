@@ -30,6 +30,7 @@ fn main() {
         &ex.content_html,
         std::path::Path::new(out),
         500,
+        &|_, _| {},
     )
     .expect("docx");
     let t_docx = t2.elapsed();

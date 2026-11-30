@@ -68,6 +68,10 @@ pub struct App {
     active_run: Option<Vec<usize>>,
     progress_done: usize,
     progress_failed: usize,
+    /// 本次运行的总篇数（用于总进度条）
+    run_total: usize,
+    /// 当前篇的实时阶段：(任务索引, 阶段描述, 0~1)
+    current_stage: Option<(usize, String, f32)>,
     busy: bool,
     searching: bool,
     listing: bool,
@@ -126,6 +130,8 @@ impl App {
             active_run: None,
             progress_done: 0,
             progress_failed: 0,
+            run_total: 0,
+            current_stage: None,
             busy: false,
             searching: false,
             listing: false,
@@ -263,6 +269,8 @@ impl App {
                     pairs.push((idx, a.link.clone()));
                 }
                 self.active_run = Some(indices);
+                self.run_total = pairs.len();
+                self.current_stage = None;
                 self.progress_done = 0;
                 self.progress_failed = 0;
                 let job = task::ExtractJob::from_config(&self.cfg);
@@ -340,6 +348,9 @@ impl App {
             TaskEvent::Progress { done, failed, .. } => {
                 self.progress_done = done;
                 self.progress_failed = failed;
+            }
+            TaskEvent::ItemStage { index, stage, frac } => {
+                self.current_stage = Some((index, stage, frac));
             }
             TaskEvent::Finished { cancelled } => {
                 if cancelled {
@@ -538,6 +549,8 @@ impl App {
         let idx = self.tasks.len() - 1;
         self.single_task_index = Some(idx);
         self.active_run = Some(vec![idx]);
+        self.run_total = 1;
+        self.current_stage = None;
         self.single_msg = Some("提取中…".to_string());
         self.progress_done = 0;
         self.progress_failed = 0;
@@ -824,6 +837,8 @@ impl App {
             pairs.push((idx, u.clone()));
         }
         self.active_run = Some(indices);
+        self.run_total = pairs.len();
+        self.current_stage = None;
         self.progress_done = 0;
         self.progress_failed = 0;
         let job = task::ExtractJob::from_config(&self.cfg);
@@ -1107,17 +1122,42 @@ https://mp.weixin.qq.com/s/…")
             return;
         }
         if self.busy {
-            let frac = if total == 0 {
-                0.0
-            } else {
-                (self.progress_done as f32) / (self.progress_done + self.progress_failed).max(1) as f32
+            // ① 当前篇实时进度
+            let (cur_frac, cur_text) = match &self.current_stage {
+                Some((idx, stage, frac)) => {
+                    let name = self
+                        .tasks
+                        .get(*idx)
+                        .map(|t| t.title.clone().unwrap_or_else(|| t.url.clone()))
+                        .unwrap_or_default();
+                    (
+                        *frac,
+                        format!(
+                            "当前篇（共 {} 篇）：{} — {}",
+                            self.run_total.max(1),
+                            truncate_title(&name, 24),
+                            stage
+                        ),
+                    )
+                }
+                None => (
+                    0.0,
+                    format!("当前篇（共 {} 篇）：准备中…", self.run_total.max(1)),
+                ),
             };
-            ui.add(
-                egui::ProgressBar::new(frac).text(format!(
-                    "本次运行：成功 {}，失败 {}",
+            ui.add(egui::ProgressBar::new(cur_frac).text(cur_text));
+
+            // ② 总进度（多篇时显示）
+            let run_total = self.run_total.max(1);
+            let finished = self.progress_done + self.progress_failed;
+            if run_total > 1 {
+                let frac = (finished as f32 / run_total as f32).clamp(0.0, 1.0);
+                ui.add(egui::ProgressBar::new(frac).text(format!(
+                    "总进度：{finished} / 共 {run_total} 篇文章（成功 {}，失败 {}）",
                     self.progress_done, self.progress_failed
-                )),
-            );
+                )));
+            }
+
             ui.horizontal(|ui| {
                 if ui.button("取消任务").clicked() {
                     if let Some(c) = &self.cancel {

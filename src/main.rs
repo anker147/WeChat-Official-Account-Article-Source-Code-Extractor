@@ -111,6 +111,7 @@ fn run_headless(args: &[String]) -> anyhow::Result<()> {
             &extracted.content_html,
             std::path::Path::new(&out),
             rules.img_max_width_px,
+            &|_, _| {},
         )?;
         if skipped > 0 {
             println!("注意：{skipped} 张图片无法获取（下载失败或微信防盗链占位图），未嵌入文档");

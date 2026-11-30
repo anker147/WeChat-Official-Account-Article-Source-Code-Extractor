@@ -47,6 +47,11 @@ fn main() {
                 );
             }
             Ok(TaskEvent::Log(msg)) => println!("[{:.1}s] {msg}", start.elapsed().as_secs_f64()),
+            Ok(TaskEvent::ItemStage { index, stage, frac }) => println!(
+                "[{:.1}s]   阶段[任务{index}] {stage} ({:.0}%)",
+                start.elapsed().as_secs_f64(),
+                frac * 100.0
+            ),
             Ok(TaskEvent::Finished { cancelled }) => {
                 println!("收到 Finished（cancelled={cancelled}）");
                 finished = true;

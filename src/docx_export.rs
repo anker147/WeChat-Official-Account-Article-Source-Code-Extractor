@@ -260,7 +260,12 @@ fn make_pic(bytes: &[u8], cap_px: u32) -> Option<Pic> {
 
 const IMG_CONCURRENCY: usize = 6;
 
-fn realize(items: &[Item], _client: &reqwest::blocking::Client, cap_px: u32) -> Result<(Vec<ReadyItem>, usize)> {
+fn realize(
+    items: &[Item],
+    _client: &reqwest::blocking::Client,
+    cap_px: u32,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<(Vec<ReadyItem>, usize)> {
     // 图片下载用独立轻量客户端：单次尝试（不重试）、20 秒超时，坏 URL 快速跳过
     let img_client = reqwest::blocking::Client::builder()
         .user_agent(crate::net::DESKTOP_UA)
@@ -282,12 +287,15 @@ fn realize(items: &[Item], _client: &reqwest::blocking::Client, cap_px: u32) -> 
     // 并行下载（分块交给 IMG_CONCURRENCY 个线程）
     let mut fetched: std::collections::HashMap<usize, Vec<u8>> = std::collections::HashMap::new();
     if !targets.is_empty() {
+        let total_imgs = targets.len();
+        let done_imgs = std::sync::atomic::AtomicUsize::new(0);
         let per = (targets.len() + IMG_CONCURRENCY - 1) / IMG_CONCURRENCY;
         let mut merged: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in targets.chunks(per.max(1)) {
                 let client_ref = &img_client;
+                let done_ref = &done_imgs;
                 handles.push(scope.spawn(move || {
                     let mut v: Vec<(usize, Option<Vec<u8>>)> = Vec::with_capacity(chunk.len());
                     for (idx, url) in chunk {
@@ -299,6 +307,8 @@ fn realize(items: &[Item], _client: &reqwest::blocking::Client, cap_px: u32) -> 
                             .ok()
                             .map(|b| b.to_vec());
                         v.push((*idx, bytes));
+                        let n = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        progress(n, total_imgs);
                     }
                     v
                 }));
@@ -396,9 +406,10 @@ pub fn export_docx(
     content_html: &str,
     out_dir: &Path,
     img_cap_px: u32,
+    progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<(PathBuf, usize)> {
     let items = parse_items(content_html);
-    let (ready, skipped) = realize(&items, client, img_cap_px)?;
+    let (ready, skipped) = realize(&items, client, img_cap_px, progress)?;
     let base = fsio::sanitize_filename(title);
     let path = fsio::dedup_path(out_dir, &base, "docx")?;
     build_docx_file(title, ready, &path)
