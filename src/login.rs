@@ -196,12 +196,7 @@ fn run_login_window() -> Result<LoginOutcome> {
     dbg_log("[child] proxy 创建成功，启动 tick 线程");
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(1500));
-        let send_result = proxy.send_event(LoginTick);
-        dbg_log(&format!(
-            "[tick] send_event={}",
-            send_result.is_ok()
-        ));
-        if send_result.is_err() {
+        if proxy.send_event(LoginTick).is_err() {
             break;
         }
     });
@@ -209,13 +204,23 @@ fn run_login_window() -> Result<LoginOutcome> {
     event_loop.run_return(move |event, _target, control_flow| {
         match event {
             Event::UserEvent(LoginTick) => {
-                let dbg_path = std::env::temp_dir().join("wx_login_debug.log");
-                if let Ok(mut f) =
-                    std::fs::OpenOptions::new().create(true).append(true).open(&dbg_path)
-                {
-                    use std::io::Write;
-                    let _ = writeln!(f, "[uev] UserEvent 已派发");
-                }
+                // 会话过期页处理：后台在登录态过期时会先显示"过期页"（带一个蓝色
+                // "登录"按钮），需点击一次才进入二维码登录页。每个心跳自动检测并点击。
+                let _ = webview.evaluate_script(
+                    r#"(function(){
+                        try {
+                            var t = document.body ? (document.body.innerText || '') : '';
+                            if (t.indexOf('过期') === -1 && t.indexOf('重新登录') === -1) { return; }
+                            var els = Array.prototype.slice.call(document.querySelectorAll(
+                                'a, button, input, [class*=btn], [class*=login], [class*=Login]'));
+                            var target = els.filter(function(e){
+                                var txt = (e.innerText || e.value || e.title || '');
+                                return txt.length > 0 && txt.length < 20 && /登录/.test(txt);
+                            })[0];
+                            if (target) { target.click(); window.__exp_clicks = (window.__exp_clicks || 0) + 1; }
+                        } catch(e) {}
+                    })()"#,
+                );
                 match poll_login(&webview, &mut poll_count) {
                     Ok(Some(outcome)) => {
                         let _ = tx.send(Ok(outcome));
