@@ -45,6 +45,9 @@ pub struct TaskItem {
     /// 提取完成时间（本地时间 "yyyy-MM-dd HH:mm:ss"）
     #[serde(default)]
     pub finished_at: Option<String>,
+    /// 该篇提取耗时（毫秒）
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
 }
 
 impl TaskItem {
@@ -56,6 +59,7 @@ impl TaskItem {
             path: None,
             error: None,
             finished_at: None,
+            elapsed_ms: None,
         }
     }
 }
@@ -114,8 +118,12 @@ pub enum TaskEvent {
     ListFailed(String),
     /// 当前登录账号身份（昵称 + user_name）
     OwnAccount { nick_name: String, user_name: String },
-    /// 切换账号时的有效性验证结果
-    SwitchCheck { user_name: String, result: std::result::Result<crate::accounts::SavedAccount, String> },
+    /// 切换账号时的有效性验证结果（含验证耗时，毫秒）
+    SwitchCheck {
+        user_name: String,
+        elapsed_ms: u64,
+        result: std::result::Result<crate::accounts::SavedAccount, String>,
+    },
     /// 单个任务状态更新
     ItemUpdate { index: usize, item: TaskItem },
     /// 当前文章的实时阶段进度（0.0~1.0）与阶段描述
@@ -228,6 +236,7 @@ pub fn spawn_extract(
                             path: None,
                             error: None,
                             finished_at: None,
+                            elapsed_ms: None,
                         },
                     });
 
@@ -259,6 +268,7 @@ pub fn spawn_extract(
                                     path: None,
                                     error: Some(format!("内部错误：{msg}")),
                                     finished_at: Some(now_string()),
+                                    elapsed_ms: None,
                                 },
                                 false,
                             )
@@ -439,6 +449,7 @@ pub fn spawn_list_articles(
 pub fn spawn_switch_check(account: crate::accounts::SavedAccount, tx: Sender<TaskEvent>) {
     let user_name = account.user_name.clone();
     std::thread::spawn(move || {
+        let started = std::time::Instant::now();
         let result = (|| -> Result<crate::accounts::SavedAccount> {
             let client = crate::net::build_platform_client(&account.cookie)?;
             // 提速：切换验证只发 1 个轻量请求（count=1 的列表查询，响应几 KB）
@@ -477,6 +488,7 @@ pub fn spawn_switch_check(account: crate::accounts::SavedAccount, tx: Sender<Tas
         })();
         let _ = tx.send(TaskEvent::SwitchCheck {
             user_name,
+            elapsed_ms: started.elapsed().as_millis() as u64,
             result: result.map_err(|e| format!("{e:#}")),
         });
     });
@@ -485,6 +497,7 @@ pub fn spawn_switch_check(account: crate::accounts::SavedAccount, tx: Sender<Tas
 /// 后台获取当前登录账号身份（登录后或手动刷新时调用）。
 pub fn spawn_fetch_own_account(cookie: String, token: String, tx: Sender<TaskEvent>) {
     std::thread::spawn(move || {
+        let started = std::time::Instant::now();
         let result = (|| -> Result<platform::OwnAccount> {
             let client = crate::net::build_platform_client(&cookie)?;
             let token = if token.trim().is_empty() {
@@ -494,15 +507,22 @@ pub fn spawn_fetch_own_account(cookie: String, token: String, tx: Sender<TaskEve
             };
             platform::fetch_own_account(&client, &token)
         })();
+        let elapsed_s = started.elapsed().as_secs_f64();
         match result {
             Ok(own) => {
                 let _ = tx.send(TaskEvent::OwnAccount {
-                    nick_name: own.nick_name,
-                    user_name: own.user_name,
+                    nick_name: own.nick_name.clone(),
+                    user_name: own.user_name.clone(),
                 });
+                let _ = tx.send(TaskEvent::Log(format!(
+                    "刷新账号完成：{}（{}），耗时 {elapsed_s:.2} 秒",
+                    own.nick_name, own.user_name
+                )));
             }
             Err(e) => {
-                let _ = tx.send(TaskEvent::Log(format!("获取当前登录账号失败：{e:#}")));
+                let _ = tx.send(TaskEvent::Log(format!(
+                    "获取当前登录账号失败：{e:#}（耗时 {elapsed_s:.2} 秒）"
+                )));
             }
         }
     });
@@ -523,6 +543,7 @@ mod tests {
                 path: Some(r"C:out测试标题.txt".to_string()),
                 error: None,
                 finished_at: Some("2026-11-29 12:00:00".to_string()),
+                elapsed_ms: Some(2150),
             },
             TaskItem::new("https://mp.weixin.qq.com/s/2"),
         ];
@@ -559,13 +580,19 @@ fn process_one(
     total: usize,
     stage: &(dyn Fn(&str, f32) + Sync),
 ) -> (TaskItem, bool) {
+    let started = std::time::Instant::now();
+    let elapsed_ms = |t: std::time::Instant| t.elapsed().as_millis() as u64;
+    let fmt_secs = |ms: u64| format!("{:.1} 秒", ms as f64 / 1000.0);
     stage("抓取并解析页面…", 0.05);
     let extracted = match extract::fetch_and_extract(client, url, &job.rules) {
         Ok(e) => e,
         Err(e) => {
+            let ms = elapsed_ms(started);
             let _ = tx.send(TaskEvent::Log(format!(
-                "[{}/{}] ❌ 提取失败（{url}）：{e:#}",
-                seq, total
+                "[{}/{}] ❌ 提取失败（{url}）：{e:#}（耗时 {}）",
+                seq,
+                total,
+                fmt_secs(ms)
             )));
             return (
                 TaskItem {
@@ -575,6 +602,7 @@ fn process_one(
                     path: None,
                     error: Some(format!("{e:#}")),
                     finished_at: Some(now_string()),
+                    elapsed_ms: Some(ms),
                 },
                 false,
             );
@@ -618,11 +646,13 @@ fn process_one(
     match save_result {
         Ok(path) => {
             stage("完成", 1.0);
+            let ms = elapsed_ms(started);
             let _ = tx.send(TaskEvent::Log(format!(
-                "[{}/{}] ✅ 已保存：{}",
+                "[{}/{}] ✅ 已保存：{}（耗时 {}）",
                 seq,
                 total,
-                path.display()
+                path.display(),
+                fmt_secs(ms)
             )));
             (
                 TaskItem {
@@ -632,14 +662,19 @@ fn process_one(
                     path: Some(path.display().to_string()),
                     error: None,
                     finished_at: Some(now_string()),
+                    elapsed_ms: Some(ms),
                 },
                 true,
             )
         }
         Err(e) => {
+            let ms = elapsed_ms(started);
             let _ = tx.send(TaskEvent::Log(format!(
-                "[{}/{}] ❌ “{}” 写入失败：{e:#}",
-                seq, total, extracted.title
+                "[{}/{}] ❌ “{}” 写入失败：{e:#}（耗时 {}）",
+                seq,
+                total,
+                extracted.title,
+                fmt_secs(ms)
             )));
             (
                 TaskItem {
@@ -649,6 +684,7 @@ fn process_one(
                     path: None,
                     error: Some(format!("{e:#}")),
                     finished_at: Some(now_string()),
+                    elapsed_ms: Some(ms),
                 },
                 false,
             )

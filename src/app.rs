@@ -299,12 +299,13 @@ impl App {
                     self.persist_accounts();
                 }
             }
-            TaskEvent::SwitchCheck { user_name, result } => {
+            TaskEvent::SwitchCheck { user_name, elapsed_ms, result } => {
                 self.switch_checking = None;
+                let secs = elapsed_ms as f64 / 1000.0;
                 match result {
                     Ok(acc) => {
                         self.log(format!(
-                            "✅ 账号「{}」会话有效，已切换（无需扫码）",
+                            "✅ 账号「{}」会话有效，已切换（无需扫码），耗时 {secs:.2} 秒",
                             acc.nick_name
                         ));
                         crate::accounts::upsert(&mut self.accounts, acc.clone());
@@ -312,7 +313,9 @@ impl App {
                         self.apply_account_switch(acc);
                     }
                     Err(e) => {
-                        self.log(format!("⚠️ 账号切换失败（可能需要重新扫码）：{e}"));
+                        self.log(format!(
+                            "⚠️ 账号切换失败（可能需要重新扫码）：{e}（耗时 {secs:.2} 秒）"
+                        ));
                         if let Some(a) = self.accounts.iter_mut().find(|a| a.user_name == user_name) {
                             a.last_failed_at = crate::accounts::now_ts();
                         }
@@ -1182,11 +1185,12 @@ https://mp.weixin.qq.com/s/…")
         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
             egui::Grid::new("task_grid")
                 .striped(true)
-                .num_columns(5)
+                .num_columns(6)
                 .spacing([12.0, 3.0])
                 .show(ui, |ui| {
                     ui.strong("文章标题");
                     ui.strong("状态");
+                    ui.strong("耗时");
                     ui.strong("提取时间");
                     ui.strong("保存位置（点击打开）");
                     ui.strong("错误信息");
@@ -1206,6 +1210,12 @@ https://mp.weixin.qq.com/s/…")
                             TaskStatus::Cancelled => (egui::Color32::GRAY, t.status.label()),
                         };
                         ui.colored_label(color, text);
+                        // 耗时列
+                        ui.monospace(
+                            t.elapsed_ms
+                                .map(|ms| format!("{:.1}s", ms as f64 / 1000.0))
+                                .unwrap_or_default(),
+                        );
                         ui.monospace(t.finished_at.clone().unwrap_or_default());
                         // 保存位置：已完成的条目可点击，用默认应用打开
                         if let (TaskStatus::Done, Some(p)) = (&t.status, &t.path) {
