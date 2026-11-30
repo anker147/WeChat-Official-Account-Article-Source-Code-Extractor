@@ -37,9 +37,14 @@ pub fn date_field(ui: &mut egui::Ui, id_salt: &str, value: &mut Option<NaiveDate
     let area_resp = egui::Area::new(id.with("popup"))
         .order(egui::Order::Foreground)
         .fixed_pos(resp.rect.left_bottom() + egui::vec2(0.0, 2.0))
+        .constrain(true)
         .show(ui.ctx(), |ui| {
+            // 固定宽度，杜绝“内容撑大 → Area 记忆尺寸变大 → 下帧更宽”的正反馈
+            ui.set_min_size(egui::vec2(238.0, 0.0));
+            ui.set_max_width(238.0);
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_min_width(232.0);
+                ui.set_min_size(egui::vec2(232.0, 0.0));
+                ui.set_max_width(232.0);
                 calendar_ui(ui, ym_id, value);
             });
         });
@@ -74,10 +79,7 @@ fn calendar_ui(ui: &mut egui::Ui, ym_id: egui::Id, value: &mut Option<NaiveDate>
                 year -= 1;
             }
         }
-        let label = format!("{year}年{month}月");
-        ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-            ui.strong(label);
-        });
+        ui.strong(format!("{year}年{month}月"));
         if ui.small_button("›").clicked() {
             month += 1;
             if month > 12 {
@@ -85,22 +87,24 @@ fn calendar_ui(ui: &mut egui::Ui, ym_id: egui::Id, value: &mut Option<NaiveDate>
                 year += 1;
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("今天").clicked() {
-                *value = Some(chrono::Local::now().date_naive());
-                return;
-            }
-            ui.ctx().data_mut(|d| d.insert_temp(ym_id, (year, month)));
-        });
+        if ui.small_button("今天").clicked() {
+            let today = chrono::Local::now().date_naive();
+            *value = Some(today);
+            year = today.year();
+            month = today.month();
+        }
+        // 月份状态每帧统一持久化（导航/今天 都生效）
+        ui.ctx().data_mut(|d| d.insert_temp(ym_id, (year, month)));
     });
 
     ui.add_space(2.0);
-    egui::Grid::new("cal_grid")
+    // Grid id 按日历实例区分，避免两个日历共享列宽状态互相干扰
+    egui::Grid::new(ym_id.with("grid"))
         .num_columns(7)
         .spacing([2.0, 2.0])
         .show(ui, |ui| {
             for w in ["一", "二", "三", "四", "五", "六", "日"] {
-                ui.strong(w);
+                ui.strong(egui::RichText::new(w).size(12.0));
             }
             ui.end_row();
 
@@ -124,9 +128,9 @@ fn calendar_ui(ui: &mut egui::Ui, ym_id: egui::Id, value: &mut Option<NaiveDate>
                     egui::Button::new(egui::RichText::new(day.to_string()).strong())
                         .fill(egui::Color32::from_rgb(60, 130, 80))
                 } else {
-                    egui::Button::new(day.to_string())
+                    egui::Button::new(egui::RichText::new(day.to_string()).size(12.0))
                 };
-                if ui.add_sized([28.0, 22.0], btn).clicked() {
+                if ui.add_sized([30.0, 20.0], btn).clicked() {
                     *value = Some(date);
                 }
                 // 周日换行
