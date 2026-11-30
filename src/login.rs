@@ -27,6 +27,43 @@ pub struct LoginOutcome {
     pub token: String,
 }
 
+/// WebView2 默认用户数据目录：`<exe 所在目录>\<exe 文件名>.WebView2`
+/// （Cookie、LocalStorage 等登录态都存在这里）。
+pub fn profile_dir() -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let name = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "wx-article-extractor.exe".to_string());
+    exe.parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(format!("{name}.WebView2"))
+}
+
+/// 清除浏览器登录态：删除 WebView2 用户数据目录（含所有 Cookie / 存储）。
+/// 用于"切换账号"：不清除的话旧会话仍有效，登录窗口会立刻判定已登录并自动关闭。
+pub fn clear_browser_session() -> anyhow::Result<()> {
+    let dir = profile_dir();
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut last_err = String::new();
+    for _ in 0..10 {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+        }
+    }
+    Err(anyhow!(
+        "清除浏览器登录态失败（文件被占用）：{}；请关闭本软件的所有窗口后重试，或手动删除目录 {}",
+        last_err,
+        dir.display()
+    ))
+}
+
 /// 子进程入口：`--login-window` 参数调用。
 /// 打开登录窗口 → 轮询登录态 → 结果写入 `--result` 指定的文件（同时打印 stdout 兜底）。
 pub fn run_login_window_standalone() {
@@ -43,6 +80,13 @@ pub fn run_login_window_standalone() {
         .position(|a| a == "--result")
         .and_then(|i| args.get(i + 1))
         .cloned();
+    // --fresh：先清除上一次的浏览器登录态（切换账号场景），再打开扫码页
+    if args.iter().any(|a| a == "--fresh") {
+        match clear_browser_session() {
+            Ok(()) => dbg_log_to(&dbg_path, "[fresh] 已清除浏览器登录态"),
+            Err(e) => dbg_log_to(&dbg_path, &format!("[fresh] 清除登录态失败：{e:#}")),
+        }
+    }
 
     let result = run_login_window();
     let payload = match result {
@@ -82,6 +126,7 @@ fn run_login_child() -> Result<LoginOutcome> {
     for attempt in 1..=3u32 {
         let mut cmd = std::process::Command::new(&exe);
         cmd.arg("--login-window")
+            .arg("--fresh")
             .arg("--result")
             .arg(&result_path)
             .stdout(std::process::Stdio::piped())
@@ -160,6 +205,17 @@ fn parse_login_output(output: &str) -> Result<LoginOutcome> {
         }
     }
     Err(anyhow!("登录窗口已关闭，未完成登录，未获取到凭证"))
+}
+
+fn dbg_log_to(path: &std::path::Path, msg: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{msg}");
+    }
 }
 
 fn dbg_log(msg: &str) {

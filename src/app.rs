@@ -447,6 +447,12 @@ impl App {
                     self.cfg.token = outcome.token;
                     self.log("✅ 登录凭证已自动获取并保存。");
                     self.save_cfg();
+                    // 登录成功后立即刷新"当前登录账号"显示
+                    task::spawn_fetch_own_account(
+                        self.cfg.cookie.clone(),
+                        self.cfg.token.clone(),
+                        self.tx(),
+                    );
                 } else {
                     // Cookie 已到手，token 为空：后台自动补取
                     let (tx, rx) = channel();
@@ -1191,8 +1197,15 @@ impl App {
             if ui.button("清除凭证").clicked() {
                 self.cfg.cookie.clear();
                 self.cfg.token.clear();
+                self.cfg.rate_limited_at = 0;
+                self.own_account = None;
                 self.save_cfg();
-                self.log("已清除登录凭证。");
+                // 同时清除浏览器（WebView2）里的登录态，否则下次打开登录窗口
+                // 会因旧会话仍有效而立刻判定"已登录"并自动关闭
+                match crate::login::clear_browser_session() {
+                    Ok(()) => self.log("已清除登录凭证与浏览器登录态（下次登录将重新扫码）。"),
+                    Err(e) => self.log(format!("凭证已清除，但浏览器登录态清理失败：{e:#}")),
+                }
             }
         });
         ui.add_space(4.0);
