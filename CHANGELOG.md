@@ -1,6 +1,8 @@
 # 更新日志
 
-版本号规则：`0.主版本.修订号`。安装包与源码同步发布在 [Releases](https://github.com/anker147/WeChat-Official-Account-Article-Source-Code-Extractor/releases)。
+版本号规则：`0.主版本.修订号`（主版本=新功能，修订号=修复/优化）。安装包与源码同步发布在 [Releases](https://github.com/anker147/WeChat-Official-Account-Article-Source-Code-Extractor/releases)。
+
+> 使用说明与常见问题见 [README.md](README.md)。
 
 ## v0.2.x
 
