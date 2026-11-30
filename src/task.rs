@@ -202,87 +202,36 @@ pub fn spawn_extract(
                 },
             });
 
-            let result = extract::fetch_and_extract(&client, &url, &job.rules);
-            let item = match result {
-                Ok(extracted) => {
-                    let save_result = if job.doc_mode {
-                        crate::docx_export::export_docx(
-                            &client,
-                            &extracted.title,
-                            &extracted.content_html,
-                            &job.output_dir,
-                            job.rules.img_max_width_px,
-                        )
-                        .map(|(path, skipped)| {
-                            if skipped > 0 {
-                                let _ = tx.send(TaskEvent::Log(format!(
-                                    "    ↳ 有 {skipped} 张图片无法获取（下载失败或微信防盗链占位图），未嵌入文档"
-                                )));
-                            }
-                            path
-                        })
-                    } else {
-                        fsio::write_article_txt(
-                            &job.output_dir,
-                            &extracted.title,
-                            &extracted.content_html,
-                            job.encoding,
-                        )
-                    };
-                    match save_result {
-                    Ok(path) => {
-                        done += 1;
-                        let _ = tx.send(TaskEvent::Log(format!(
-                            "[{}/{}] ✅ 已保存：{}",
-                            i + 1,
-                            total,
-                            path.display()
-                        )));
-                        TaskItem {
-                            url,
-                            title: Some(extracted.title),
-                            status: TaskStatus::Done,
-                            path: Some(path.display().to_string()),
-                            error: None,
-                            finished_at: Some(now_string()),
-                        }
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        let _ = tx.send(TaskEvent::Log(format!(
-                            "[{}/{}] ❌ “{}” 写入失败：{e:#}",
-                            i + 1,
-                            total,
-                            extracted.title
-                        )));
-                        TaskItem {
-                            url,
-                            title: Some(extracted.title),
-                            status: TaskStatus::Failed,
-                            path: None,
-                            error: Some(format!("{e:#}")),
-                            finished_at: Some(now_string()),
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                    failed += 1;
+            // 单篇处理包在 catch_unwind 里：任何库级 panic 只让本篇失败，批量继续
+            let (item, ok) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                process_one(&client, &url, &job, &tx, i + 1, total)
+            })) {
+                Ok(r) => r,
+                Err(payload) => {
+                    let msg = panic_message(&payload);
                     let _ = tx.send(TaskEvent::Log(format!(
-                        "[{}/{}] ❌ 提取失败（{url}）：{e:#}",
+                        "[{}/{}] ❌ 内部错误（已跳过该篇）：{msg}",
                         i + 1,
                         total
                     )));
-                    TaskItem {
-                        url,
-                        title: None,
-                        status: TaskStatus::Failed,
-                        path: None,
-                        error: Some(format!("{e:#}")),
-                        finished_at: Some(now_string()),
-                    }
+                    (
+                        TaskItem {
+                            url: url.clone(),
+                            title: None,
+                            status: TaskStatus::Failed,
+                            path: None,
+                            error: Some(format!("内部错误：{msg}")),
+                            finished_at: Some(now_string()),
+                        },
+                        false,
+                    )
                 }
             };
+            if ok {
+                done += 1;
+            } else {
+                failed += 1;
+            }
             let _ = tx.send(TaskEvent::ItemUpdate { index: task_idx, item });
             let _ = tx.send(TaskEvent::Progress { done, failed, total });
 
@@ -435,17 +384,39 @@ pub fn spawn_switch_check(account: crate::accounts::SavedAccount, tx: Sender<Tas
     std::thread::spawn(move || {
         let result = (|| -> Result<crate::accounts::SavedAccount> {
             let client = crate::net::build_platform_client(&account.cookie)?;
-            // 先取最新 token（跟随重定向；Cookie 失效会失败）
-            let token = crate::platform::fetch_token(&client)?;
-            // 再用该 token 验证能否取到账号身份（进一步确认会话有效）
-            let own = crate::platform::fetch_own_account(&client, &token)?;
-            let mut refreshed = account;
-            refreshed.token = token;
-            refreshed.nick_name = own.nick_name;
-            refreshed.user_name = own.user_name;
-            refreshed.saved_at = crate::accounts::now_ts();
-            refreshed.last_failed_at = 0;
-            Ok(refreshed)
+            // 提速：切换验证只发 1 个轻量请求（count=1 的列表查询，响应几 KB）
+            // 1) 先用已保存的 token 校验（绝大多数情况 token 未变，一步即成功）
+            if !account.token.trim().is_empty()
+                && crate::platform::quick_check_session(
+                    &client,
+                    &account.token,
+                    &account.user_name,
+                )
+                .unwrap_or(false)
+            {
+                let mut acc = account;
+                acc.saved_at = crate::accounts::now_ts();
+                acc.last_failed_at = 0;
+                return Ok(acc);
+            }
+            // 2) token 可能已轮换：重新获取 token 后再校验一次
+            let token = crate::platform::fetch_token(&client).map_err(|e| {
+                anyhow::anyhow!("会话已过期，请重新扫码登录该账号（{e:#}）")
+            })?;
+            let valid = crate::platform::quick_check_session(
+                &client,
+                &token,
+                &account.user_name,
+            )
+            .unwrap_or(false);
+            if !valid {
+                anyhow::bail!("会话已过期，请重新扫码登录该账号");
+            }
+            let mut acc = account;
+            acc.token = token;
+            acc.saved_at = crate::accounts::now_ts();
+            acc.last_failed_at = 0;
+            Ok(acc)
         })();
         let _ = tx.send(TaskEvent::SwitchCheck {
             user_name,
@@ -518,5 +489,111 @@ mod tests {
         assert_eq!(loaded.len(), HISTORY_MAX);
         assert_eq!(loaded[0].url, format!("https://mp.weixin.qq.com/s/{}", 600 - HISTORY_MAX));
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// 处理单篇文章：提取 → 保存（源码 txt 或 Word 文档）。返回 (任务项, 是否成功)。
+fn process_one(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    job: &ExtractJob,
+    tx: &Sender<TaskEvent>,
+    seq: usize,
+    total: usize,
+) -> (TaskItem, bool) {
+    let extracted = match extract::fetch_and_extract(client, url, &job.rules) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = tx.send(TaskEvent::Log(format!(
+                "[{}/{}] ❌ 提取失败（{url}）：{e:#}",
+                seq, total
+            )));
+            return (
+                TaskItem {
+                    url: url.to_string(),
+                    title: None,
+                    status: TaskStatus::Failed,
+                    path: None,
+                    error: Some(format!("{e:#}")),
+                    finished_at: Some(now_string()),
+                },
+                false,
+            );
+        }
+    };
+
+    let save_result = if job.doc_mode {
+        crate::docx_export::export_docx(
+            client,
+            &extracted.title,
+            &extracted.content_html,
+            &job.output_dir,
+            job.rules.img_max_width_px,
+        )
+        .map(|(path, skipped)| {
+            if skipped > 0 {
+                let _ = tx.send(TaskEvent::Log(format!(
+                    "    ↳ 有 {skipped} 张图片无法获取（下载失败/防盗链占位图/非图片内容），未嵌入文档"
+                )));
+            }
+            path
+        })
+    } else {
+        fsio::write_article_txt(
+            &job.output_dir,
+            &extracted.title,
+            &extracted.content_html,
+            job.encoding,
+        )
+    };
+
+    match save_result {
+        Ok(path) => {
+            let _ = tx.send(TaskEvent::Log(format!(
+                "[{}/{}] ✅ 已保存：{}",
+                seq,
+                total,
+                path.display()
+            )));
+            (
+                TaskItem {
+                    url: url.to_string(),
+                    title: Some(extracted.title),
+                    status: TaskStatus::Done,
+                    path: Some(path.display().to_string()),
+                    error: None,
+                    finished_at: Some(now_string()),
+                },
+                true,
+            )
+        }
+        Err(e) => {
+            let _ = tx.send(TaskEvent::Log(format!(
+                "[{}/{}] ❌ “{}” 写入失败：{e:#}",
+                seq, total, extracted.title
+            )));
+            (
+                TaskItem {
+                    url: url.to_string(),
+                    title: Some(extracted.title),
+                    status: TaskStatus::Failed,
+                    path: None,
+                    error: Some(format!("{e:#}")),
+                    finished_at: Some(now_string()),
+                },
+                false,
+            )
+        }
+    }
+}
+
+/// 提取 panic 载荷中的可读信息。
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知内部错误".to_string()
     }
 }

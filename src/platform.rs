@@ -227,6 +227,38 @@ fn decode_js_escapes(s: &str) -> String {
         .replace("&#39;", "'")
 }
 
+/// 轻量会话校验：用自己的 fakeid 发一次 count=1 的列表请求（响应仅几 KB）。
+/// - ret=0：会话有效
+/// - ret=200013：被限频，但会话有效
+/// - 200002/200003/61451/61452：会话失效
+pub fn quick_check_session(
+    client: &reqwest::blocking::Client,
+    token: &str,
+    own_user_name: &str,
+) -> Result<bool> {
+    let text = client
+        .get("https://mp.weixin.qq.com/cgi-bin/appmsg")
+        .query(&[
+            ("action", "list_ex".to_string()),
+            ("begin", "0".to_string()),
+            ("count", "1".to_string()),
+            ("fakeid", own_user_name.to_string()),
+            ("type", "9".to_string()),
+            ("query", String::new()),
+            ("token", token.to_string()),
+            ("lang", "zh_CN".to_string()),
+            ("f", "json".to_string()),
+            ("ajax", "1".to_string()),
+        ])
+        .send()
+        .context("会话校验请求失败")?
+        .text()
+        .context("读取会话校验响应失败")?;
+    let v: Value = serde_json::from_str(&text).context("会话校验响应不是 JSON")?;
+    let ret = v["base_resp"]["ret"].as_i64().unwrap_or(-1);
+    Ok(matches!(ret, 0 | 200013))
+}
+
 pub fn list_articles(
     client: &reqwest::blocking::Client,
     token: &str,

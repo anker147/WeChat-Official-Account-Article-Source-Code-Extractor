@@ -4,7 +4,6 @@
 //! webp 自动转 PNG），标题居中加粗置顶；图片沿用源码模式的宽度上限（EMU 换算）。
 
 use crate::fsio;
-use crate::net;
 use anyhow::{Context, Result};
 use docx_rs::{AlignmentType, Docx, Pic, Run};
 use regex::Regex;
@@ -48,7 +47,7 @@ fn is_wechat_placeholder(bytes: &[u8]) -> bool {
 // ---------------- HTML 展平 ----------------
 
 /// 把清洗后的正文 HTML 展平为“段落文本 / 图片链接”序列。
-pub fn parse_items(content_html: &str) -> Vec<Item> {
+fn parse_items(content_html: &str) -> Vec<Item> {
     let doc = Html::parse_fragment(content_html);
     let root = doc.root_element();
     let mut items = Vec::new();
@@ -215,11 +214,6 @@ fn flush(buf: &mut String, items: &mut Vec<Item>) {
 
 // ---------------- 图片处理 ----------------
 
-fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
-    reader.into_dimensions().ok()
-}
-
 /// 显示尺寸：宽度超过上限时等比缩到上限（0 = 不限制）。
 fn display_size(w: u32, h: u32, cap_px: u32) -> (u32, u32) {
     let (w, h) = if w == 0 || h == 0 { (600, 400) } else { (w, h) };
@@ -231,31 +225,95 @@ fn display_size(w: u32, h: u32, cap_px: u32) -> (u32, u32) {
     }
 }
 
-fn emu(px: u32) -> u32 {
-    px.saturating_mul(9525)
+/// 把任意格式的图片字节解码并转成 PNG，再构造 docx 图片元素。
+/// 注意：不使用 docx-rs 的 `Pic::new`（内部对非法图片会 panic，导致整批任务卡死），
+/// 这里任何解码失败都返回 None，由调用方计入"跳过"。
+fn make_pic(bytes: &[u8], cap_px: u32) -> Option<Pic> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (nw, nh) = image::GenericImageView::dimensions(&img);
+    let (w, h) = display_size(nw, nh, cap_px);
+    let mut png = Vec::new();
+    let mut cursor = Cursor::new(&mut png);
+    img.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
+    Some(Pic::new_with_dimensions(png, w, h))
 }
 
-fn realize(items: &[Item], client: &reqwest::blocking::Client, cap_px: u32) -> Result<(Vec<ReadyItem>, usize)> {
+const IMG_CONCURRENCY: usize = 4;
+
+fn realize(items: &[Item], _client: &reqwest::blocking::Client, cap_px: u32) -> Result<(Vec<ReadyItem>, usize)> {
+    // 图片下载用独立轻量客户端：单次尝试（不重试）、20 秒超时，坏 URL 快速跳过
+    let img_client = reqwest::blocking::Client::builder()
+        .user_agent(crate::net::DESKTOP_UA)
+        .timeout(std::time::Duration::from_secs(20))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .context("构建图片下载客户端失败")?;
+
+    // 收集待下载图片（索引, URL）
+    let targets: Vec<(usize, String)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, it)| match it {
+            Item::Image(url) => Some((i, url.clone())),
+            _ => None,
+        })
+        .collect();
+
+    // 并行下载（分块交给 IMG_CONCURRENCY 个线程）
+    let mut fetched: std::collections::HashMap<usize, Vec<u8>> = std::collections::HashMap::new();
+    if !targets.is_empty() {
+        let per = (targets.len() + IMG_CONCURRENCY - 1) / IMG_CONCURRENCY;
+        let mut merged: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in targets.chunks(per.max(1)) {
+                let client_ref = &img_client;
+                handles.push(scope.spawn(move || {
+                    let mut v: Vec<(usize, Option<Vec<u8>>)> = Vec::with_capacity(chunk.len());
+                    for (idx, url) in chunk {
+                        let bytes = client_ref
+                            .get(url)
+                            .send()
+                            .and_then(|r| r.error_for_status())
+                            .and_then(|r| r.bytes())
+                            .ok()
+                            .map(|b| b.to_vec());
+                        v.push((*idx, bytes));
+                    }
+                    v
+                }));
+            }
+            for h in handles {
+                match h.join() {
+                    Ok(v) => merged.extend(v),
+                    Err(_) => { /* 该块线程异常，图片按失败处理 */ }
+                }
+            }
+        });
+        for (idx, bytes) in merged {
+            if let Some(b) = bytes {
+                fetched.insert(idx, b);
+            }
+        }
+    }
+
     let mut out = Vec::new();
     let mut skipped = 0usize;
-    for it in items {
+    for (i, it) in items.iter().enumerate() {
         match it {
             Item::Text(t) => out.push(ReadyItem::Text(t.clone())),
-            Item::Image(url) => match net::get_bytes(client, url) {
-                Ok(bytes) => {
+            Item::Image(_) => match fetched.remove(&i) {
+                Some(bytes) => {
                     if is_wechat_placeholder(&bytes) {
                         skipped += 1; // 微信防盗链占位图，不嵌入
                         continue;
                     }
-                    let (nw, nh) = image_dimensions(&bytes).unwrap_or((600, 400));
-                    let (w, h) = display_size(nw, nh, cap_px);
-                    // Pic::new 自动把 jpeg/gif/webp 等转为 PNG
-                    let pic = Pic::new(&bytes).size(emu(w), emu(h));
-                    out.push(ReadyItem::Image(pic));
+                    match make_pic(&bytes, cap_px) {
+                        Some(pic) => out.push(ReadyItem::Image(pic)),
+                        None => skipped += 1, // 非图片内容/解码失败，跳过
+                    }
                 }
-                Err(_) => {
-                    skipped += 1; // 单张图失败不阻断整篇
-                }
+                None => skipped += 1, // 下载失败
             },
         }
     }
