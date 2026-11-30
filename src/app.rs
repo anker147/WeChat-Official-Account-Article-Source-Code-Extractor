@@ -44,6 +44,7 @@ pub struct App {
     single_task_index: Option<usize>,
 
     // 批量（平台模式）
+    #[allow(dead_code)]
     account_query: String,
     search_results: Vec<BizAccount>,
     selected_biz: Option<usize>,
@@ -529,6 +530,7 @@ impl App {
         self.log("已打开登录窗口：请在窗口中登录公众号平台（mp.weixin.qq.com），登录成功后窗口会自动关闭并抓取凭证。");
     }
 
+    #[allow(dead_code)]
     fn start_search(&mut self) {
         let q = self.account_query.trim().to_string();
         if q.is_empty() {
@@ -759,84 +761,42 @@ impl App {
     }
 
     fn ui_batch_platform(&mut self, ui: &mut egui::Ui) {
-        // 顶部：更换登录账号（一键 = 清空凭证 + 清除浏览器登录态 + 打开登录窗口）
+        // 顶部：登录按钮（无凭证时=打开登录窗口；已有凭证时=更换登录账号）
+        let has_creds = self.cfg.credentials_ready();
         ui.horizontal(|ui| {
+            let label = if has_creds {
+                "🔄 更换登录账号"
+            } else {
+                "🔓 打开登录窗口"
+            };
+            let hover = if has_creds {
+                "清空当前凭证与浏览器登录态，并打开登录窗口扫码登录新账号"
+            } else {
+                "打开登录窗口，扫码登录公众号平台账号"
+            };
             if ui
                 .add_enabled(
                     !self.login_pending,
-                    egui::Button::new(
-                        egui::RichText::new("🔄 更换登录账号").strong(),
-                    ),
+                    egui::Button::new(egui::RichText::new(label).strong()),
                 )
-                .on_hover_text("清空当前凭证与浏览器登录态，并打开登录窗口扫码登录新账号")
+                .on_hover_text(hover)
                 .clicked()
             {
-                self.switch_account();
+                if has_creds {
+                    self.switch_account();
+                } else {
+                    self.start_login();
+                }
             }
             if self.login_pending {
                 ui.spinner();
                 ui.label("登录窗口已打开，请扫码登录…");
-            } else {
-                ui.label(
-                    egui::RichText::new("要迁移哪个公众号的文章，就用该公众号的运营账号登录")
-                        .small()
-                        .weak(),
-                );
-            }
-        });
-
-        // 凭证状态
-        ui.horizontal(|ui| {
-            if self.cfg.credentials_ready() {
+            } else if has_creds {
                 ui.colored_label(egui::Color32::from_rgb(120, 220, 120), "✅ 已获取登录凭证");
             } else {
                 ui.colored_label(egui::Color32::from_rgb(240, 180, 80), "⚠️ 尚未获取登录凭证");
             }
-            if ui.small_button("打开登录窗口自动抓取").clicked() {
-                self.start_login();
-            }
         });
-
-        ui.add_space(4.0);
-        // 搜索公众号
-        ui.horizontal(|ui| {
-            ui.label("公众号名称或微信号：");
-            let resp = egui::TextEdit::singleline(&mut self.account_query)
-                .hint_text("如：HLJ外院信工（支持公众号名称或微信号）")
-                .desired_width(320.0)
-                .show(ui);
-            let enter = resp.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let enabled = self.cfg.credentials_ready() && !self.searching && !self.busy;
-            if (ui.add_enabled(enabled, egui::Button::new("搜索公众号")).clicked() || enter)
-                && enabled
-                && !self.account_query.trim().is_empty()
-            {
-                self.start_search();
-            }
-            if self.searching {
-                ui.spinner();
-            }
-        });
-        if !self.cfg.credentials_ready() {
-            ui.label("提示：请先在右上角【设置】页登录，或粘贴 Cookie。");
-        }
-
-        // 搜索结果
-        if !self.search_results.is_empty() {
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                let results = self.search_results.clone();
-                for (i, b) in results.iter().enumerate() {
-                    let text = format!("{} —— {}", b.nickname, b.signature);
-                    if ui
-                        .selectable_label(self.selected_biz == Some(i), text)
-                        .clicked()
-                    {
-                        self.selected_biz = Some(i);
-                    }
-                }
-            });
-        }
 
         // 当前登录账号（appmsg 只能拉登录账号自己的文章）
         ui.add_space(4.0);
@@ -866,7 +826,7 @@ impl App {
         });
         ui.label(
             egui::RichText::new(
-                "说明：微信已限制「文章列表」接口只能拉取当前登录账号自己的文章。                 要迁移某个公众号的文章，请用该公众号的运营账号登录。",
+                "说明：微信已限制「文章列表」接口只能拉取当前登录账号自己的文章，要迁移某个公众号的文章，请用该公众号的运营账号登录。",
             )
             .small()
             .weak(),
