@@ -70,6 +70,10 @@ pub struct App {
     progress_failed: usize,
     /// 本次运行的总篇数（用于总进度条）
     run_total: usize,
+    /// 上次保存时的输出目录（用于检测目录变更）
+    saved_output_dir: String,
+    /// 待确认的文件迁移：(旧目录, 新目录)
+    migration_pending: Option<(String, String)>,
     /// 当前篇的实时阶段：(任务索引, 阶段描述, 0~1)
     current_stage: Option<(usize, String, f32)>,
     busy: bool,
@@ -100,6 +104,7 @@ impl App {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         crate::config::migrate_legacy_data();
         let cfg = Config::load();
+        let initial_output_dir = cfg.output_dir.clone();
         let (tx, rx) = channel();
         // 启动时静默检查更新（有新版本时写日志提醒）
         {
@@ -132,6 +137,8 @@ impl App {
             progress_failed: 0,
             run_total: 0,
             current_stage: None,
+            saved_output_dir: initial_output_dir,
+            migration_pending: None,
             busy: false,
             searching: false,
             listing: false,
@@ -163,6 +170,103 @@ impl App {
     fn save_cfg(&mut self) {
         if let Err(e) = self.cfg.save() {
             self.log(format!("保存设置失败：{e:#}"));
+        }
+        self.check_output_dir_change();
+    }
+
+    /// 输出目录变更检测：若新目录与旧目录不同，且旧目录中存在已导出的
+    /// txt/docx 文件，则弹出「是否迁移旧文件」对话框。
+    fn check_output_dir_change(&mut self) {
+        let cur = self.cfg.output_dir.trim().to_string();
+        if self.saved_output_dir == cur {
+            return;
+        }
+        let old = self.saved_output_dir.clone();
+        self.saved_output_dir = cur.clone();
+
+        let new_path = std::path::PathBuf::from(&cur);
+        let old_path = std::path::PathBuf::from(&old);
+        if cur.is_empty() || old.is_empty() || new_path == old_path {
+            return;
+        }
+        let count = crate::fsio::count_exported_files(&old_path);
+        if count > 0 {
+            self.log(format!(
+                "输出目录已更改为：{cur}（旧目录中有 {count} 个导出文件）"
+            ));
+            self.migration_pending = Some((old, cur));
+        } else {
+            self.log(format!("输出目录已更改为：{cur}"));
+        }
+    }
+
+    /// 执行旧输出目录中的导出文件迁移（仅 txt/docx），并同步更新提取记录路径。
+    fn run_migration(&mut self, old_dir: String, new_dir: String) {
+        let old_p = std::path::PathBuf::from(&old_dir);
+        let new_p = std::path::PathBuf::from(&new_dir);
+        match crate::fsio::migrate_exported_files(&old_p, &new_p) {
+            Ok(moved) => {
+                let mut updated = 0usize;
+                for (o, n) in &moved {
+                    let os = o.display().to_string();
+                    let ns = n.display().to_string();
+                    for t in self.tasks.iter_mut() {
+                        if t.path.as_deref() == Some(os.as_str()) {
+                            t.path = Some(ns.clone());
+                            updated += 1;
+                        }
+                    }
+                }
+                if moved.len() > 0 {
+                    self.persist_history();
+                }
+                self.log(format!(
+                    "✅ 已迁移 {} 个导出文件到新目录（同步更新 {updated} 条提取记录的路径）",
+                    moved.len()
+                ));
+            }
+            Err(e) => self.log(format!("迁移旧输出文件失败：{e:#}")),
+        }
+    }
+
+    /// 询问是否迁移旧输出文件的对话框。
+    fn ui_migration_dialog(&mut self, ctx: &egui::Context) {
+        let Some((old_dir, new_dir)) = self.migration_pending.clone() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(egui::RichText::new("输出目录已更改").strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(520.0);
+                ui.label("检测到输出目录已更改：");
+                ui.add_space(4.0);
+                ui.monospace(format!("旧目录：{old_dir}"));
+                ui.monospace(format!("新目录：{new_dir}"));
+                ui.add_space(6.0);
+                ui.label(
+                    "是否把旧目录中已导出的文件（.txt / .docx）迁移到新目录？                     （其他类型文件不会被移动）",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("迁移旧文件").strong()))
+                        .clicked()
+                    {
+                        self.run_migration(old_dir.clone(), new_dir.clone());
+                        self.migration_pending = None;
+                    }
+                    if ui.button("不迁移，仅使用新目录").clicked() {
+                        self.migration_pending = None;
+                        self.log(format!("已切换到新输出目录：{new_dir}"));
+                    }
+                });
+            });
+        if !open {
+            self.migration_pending = None;
         }
     }
 
@@ -881,6 +985,7 @@ impl eframe::App for App {
         self.poll_events(ctx);
         self.ui_update_dialog(ctx);
         self.ui_account_dialog(ctx);
+        self.ui_migration_dialog(ctx);
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {

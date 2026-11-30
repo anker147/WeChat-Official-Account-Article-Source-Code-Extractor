@@ -88,3 +88,132 @@ mod tests {
         assert_eq!(sanitize_filename("   "), "未命名文章");
     }
 }
+
+/// 输出目录中已导出的文件扩展名（迁移时只处理这些，不碰其他文件）。
+const EXPORT_EXTS: [&str; 2] = ["txt", "docx"];
+
+fn is_exported_file(path: &std::path::Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| EXPORT_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+            .unwrap_or(false)
+}
+
+/// 统计目录下（仅顶层）的导出文件数量（.txt / .docx）。
+pub fn count_exported_files(dir: &Path) -> usize {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .flatten()
+            .filter(|e| is_exported_file(&e.path()))
+            .count(),
+        Err(_) => 0,
+    }
+}
+
+/// 把旧输出目录中的导出文件（仅 .txt / .docx，仅顶层）迁移到新目录。
+/// 重名自动避让；跨盘（rename 失败）自动改为复制后删除。
+/// 返回已迁移的 (旧路径, 新路径) 列表，供调用方同步更新提取记录。
+pub fn migrate_exported_files(
+    old_dir: &Path,
+    new_dir: &Path,
+) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+    let mut moved = Vec::new();
+    if !old_dir.exists() || old_dir == new_dir {
+        return Ok(moved);
+    }
+    std::fs::create_dir_all(new_dir)
+        .with_context(|| format!("无法创建新输出目录：{}", new_dir.display()))?;
+
+    let entries = std::fs::read_dir(old_dir)
+        .with_context(|| format!("读取旧输出目录失败：{}", old_dir.display()))?;
+
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        if !is_exported_file(&src_path) {
+            continue; // 只迁移导出的 txt/docx，其他文件不动
+        }
+        let name = match src_path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_string(),
+            None => continue,
+        };
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) => (s.to_string(), e.to_string()),
+            None => continue,
+        };
+        // 新目录中重名避让
+        let dest = dedup_path(new_dir, &stem, &ext)?;
+
+        // 优先 rename；跨盘失败时退回复制+删除
+        if std::fs::rename(&src_path, &dest).is_err() {
+            std::fs::copy(&src_path, &dest)
+                .with_context(|| format!("复制失败：{}", src_path.display()))?;
+            let _ = std::fs::remove_file(&src_path);
+        }
+        moved.push((src_path, dest));
+    }
+    Ok(moved)
+}
+
+#[cfg(test)]
+mod migrate_tests {
+    use super::*;
+
+    fn touch(dir: &Path, name: &str, content: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(name), content).unwrap();
+    }
+
+    #[test]
+    fn migrates_only_txt_and_docx() {
+        let base = std::env::temp_dir().join(format!("wx_mig_{}", std::process::id()));
+        let old = base.join("old");
+        let new = base.join("new");
+        touch(&old, "文章一.txt", "a");
+        touch(&old, "文章二.docx", "b");
+        touch(&old, "app.js", "j"); // 不应迁移
+        touch(&old, "note.md", "m"); // 不应迁移
+
+        let moved = migrate_exported_files(&old, &new).unwrap();
+        assert_eq!(moved.len(), 2, "只应迁移 txt/docx");
+        assert!(new.join("文章一.txt").exists());
+        assert!(new.join("文章二.docx").exists());
+        assert!(!new.join("app.js").exists());
+        // 原位置的导出文件已移走，其他文件保留
+        assert!(!old.join("文章一.txt").exists());
+        assert!(old.join("app.js").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn avoids_name_collision() {
+        let base = std::env::temp_dir().join(format!("wx_mig_c_{}", std::process::id()));
+        let old = base.join("old");
+        let new = base.join("new");
+        touch(&old, "同名.txt", "old-content");
+        touch(&new, "同名.txt", "existing");
+
+        let moved = migrate_exported_files(&old, &new).unwrap();
+        assert_eq!(moved.len(), 1);
+        // 原文件保留，新文件以 (2) 命名
+        assert_eq!(
+            std::fs::read_to_string(new.join("同名.txt")).unwrap(),
+            "existing"
+        );
+        assert!(new.join("同名(2).txt").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn count_exported_files_works() {
+        let base = std::env::temp_dir().join(format!("wx_cnt_{}", std::process::id()));
+        touch(&base, "a.txt", "");
+        touch(&base, "b.docx", "");
+        touch(&base, "c.js", "");
+        assert_eq!(count_exported_files(&base), 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
