@@ -10,6 +10,7 @@
 
 pub mod app;
 pub mod config;
+pub mod datepick;
 pub mod docx_export;
 pub mod extract;
 pub mod fsio;

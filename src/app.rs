@@ -47,8 +47,8 @@ pub struct App {
     account_query: String,
     search_results: Vec<BizAccount>,
     selected_biz: Option<usize>,
-    start_date_s: String,
-    end_date_s: String,
+    start_date: Option<NaiveDate>,
+    end_date: Option<NaiveDate>,
 
     // 批量（链接模式）
     links_text: String,
@@ -106,8 +106,8 @@ impl App {
             account_query: String::new(),
             search_results: Vec::new(),
             selected_biz: None,
-            start_date_s: String::new(),
-            end_date_s: String::new(),
+            start_date: None,
+            end_date: None,
             links_text: String::new(),
             tasks: crate::task::load_history(),
             active_run: None,
@@ -507,20 +507,24 @@ impl App {
             Some(i) if i < self.search_results.len() => self.search_results[i].fakeid.clone(),
             _ => return,
         };
-        let start = match NaiveDate::parse_from_str(self.start_date_s.trim(), "%Y-%m-%d") {
-            Ok(d) => d,
-            Err(_) => {
-                self.log("开始日期格式不正确，请用 yyyy-MM-dd，例如 2024-09-01");
+        let start = match self.start_date {
+            Some(d) => d,
+            None => {
+                self.log("请先选择开始日期");
                 return;
             }
         };
-        let end = match NaiveDate::parse_from_str(self.end_date_s.trim(), "%Y-%m-%d") {
-            Ok(d) => d,
-            Err(_) => {
-                self.log("结束日期格式不正确，请用 yyyy-MM-dd，例如 2024-09-30");
+        let end = match self.end_date {
+            Some(d) => d,
+            None => {
+                self.log("请先选择结束日期");
                 return;
             }
         };
+        if start > end {
+            self.log("开始日期不能晚于结束日期，请调整");
+            return;
+        }
         self.listing = true;
         task::spawn_list_articles(
             self.cfg.cookie.clone(),
@@ -762,21 +766,13 @@ impl App {
             });
         }
 
-        // 时间范围
+        // 时间范围（日历控件，无时分秒）
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label("时间范围：");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.start_date_s)
-                    .hint_text("开始 yyyy-MM-dd")
-                    .desired_width(130.0),
-            );
+            crate::datepick::date_field(ui, "batch_start_date", &mut self.start_date, 150.0);
             ui.label("至");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.end_date_s)
-                    .hint_text("结束 yyyy-MM-dd")
-                    .desired_width(130.0),
-            );
+            crate::datepick::date_field(ui, "batch_end_date", &mut self.end_date, 150.0);
         });
         ui.horizontal(|ui| {
             let enabled = self.cfg.credentials_ready()

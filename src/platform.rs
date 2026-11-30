@@ -149,6 +149,17 @@ pub fn list_articles(
     let mut freq_retries = 0usize;
     let page_size = 5i64;
 
+    log(format!(
+        "开始拉取文章列表：fakeid={fakeid}，token={}（前 6 位），时间范围 {} ~ {}",
+        &token[..token.len().min(6)],
+        chrono::DateTime::from_timestamp(start_ts, 0)
+            .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default(),
+        chrono::DateTime::from_timestamp(end_ts, 0)
+            .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default(),
+    ));
+
     loop {
         if page >= 240 {
             log("已达翻页上限（1200 篇），停止拉取".to_string());
@@ -197,14 +208,21 @@ pub fn list_articles(
         let items = v["app_msg_list"].as_array().unwrap_or(&empty);
         if items.is_empty() {
             if begin == 0 {
-                log("该公众号没有文章，或时间范围内没有文章".to_string());
+                // 诊断：ret=0 但列表为空——输出响应片段帮助定位（fakeid 错误/无文章/无权限等）
+                log(format!(
+                    "第 1 页返回空列表（ret=0）。响应片段：{}",
+                    &text[..text.len().min(220)]
+                ));
             }
             break;
         }
 
         let mut reached_oldest = false;
+        let mut hit = 0usize;
+        let mut newest_ts = 0i64;
         for it in items {
             let ts = it["create_time"].as_i64().unwrap_or(0);
+            newest_ts = newest_ts.max(ts);
             if ts < start_ts {
                 reached_oldest = true;
                 break;
@@ -215,6 +233,7 @@ pub fn list_articles(
             let title = it["title"].as_str().unwrap_or("").to_string();
             let link = unescape_html(it["link"].as_str().unwrap_or(""));
             if !link.is_empty() {
+                hit += 1;
                 out.push(ArticleMeta {
                     title,
                     link,
@@ -222,8 +241,12 @@ pub fn list_articles(
                 });
             }
         }
+        let newest_date = chrono::DateTime::from_timestamp(newest_ts, 0)
+            .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| "未知".to_string());
         log(format!(
-            "第 {page} 页：范围内已获取 {} 篇（翻页中…）",
+            "第 {page} 页：原始 {} 条，时间范围命中 {hit} 条，累计 {} 篇（本页最新文章日期：{newest_date}）",
+            items.len(),
             out.len()
         ));
 
