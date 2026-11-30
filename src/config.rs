@@ -84,6 +84,9 @@ pub struct Config {
     /// 单篇提取间隔下限/上限（毫秒），避免批量过快被限制
     pub extract_delay_min_ms: u64,
     pub extract_delay_max_ms: u64,
+    /// 最近一次平台限频（200013）发生的 Unix 时间戳（秒）；0 = 无记录。
+    /// 用于提醒"账号级限频冷却期内重试大概率仍被限"。
+    pub rate_limited_at: i64,
 }
 
 impl Default for Config {
@@ -99,6 +102,7 @@ impl Default for Config {
             token: String::new(),
             extract_delay_min_ms: 1000,
             extract_delay_max_ms: 2500,
+            rate_limited_at: 0,
         }
     }
 }

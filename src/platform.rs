@@ -142,16 +142,21 @@ pub fn list_articles(
     delay_min_ms: u64,
     delay_max_ms: u64,
     log: &dyn Fn(String),
+    on_limited: &dyn Fn(),
 ) -> Result<Vec<ArticleMeta>> {
     let mut out = Vec::new();
     let mut begin: i64 = 0;
     let mut page = 0usize;
     let mut freq_retries = 0usize;
     let page_size = 5i64;
+    // 平台 200013 为账号级限频（刷新 token 无效），且急切重试可能续期。
+    // 因此只做 2 次短退避后快速失败，把"等待 30-60 分钟"的决定交给用户。
+    let retry_waits = [60u64, 120];
+    let mut token_owned = token.to_string();
 
     log(format!(
         "开始拉取文章列表：fakeid={fakeid}，token={}（前 6 位），时间范围 {} ~ {}",
-        &token[..token.len().min(6)],
+        &token_owned[..token_owned.len().min(6)],
         chrono::DateTime::from_timestamp(start_ts, 0)
             .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default(),
@@ -174,7 +179,7 @@ pub fn list_articles(
                 ("fakeid", fakeid.to_string()),
                 ("type", "9".to_string()),
                 ("query", String::new()),
-                ("token", token.to_string()),
+                ("token", token_owned.clone()),
                 ("lang", "zh_CN".to_string()),
                 ("f", "json".to_string()),
                 ("ajax", "1".to_string()),
@@ -189,16 +194,21 @@ pub fn list_articles(
         if let Some((ret, msg)) = base_resp_err(&v) {
             if ret == 200013 || ret == 200002 {
                 freq_retries += 1;
-                if freq_retries > 3 {
+                if freq_retries > retry_waits.len() {
                     bail!(
-                        "平台限频次数过多（连续 3 次退避均被限），建议几分钟后再试（已获取 {} 篇）",
+                        "平台限频（账号级，通常持续 30-60 分钟）且重试未能解除。建议：\
+                         ① 立即停止重试，等 30-60 分钟后再拉取（期间频繁重试会续期限频）；\
+                         ② 或在登录窗口换一个微信账号登录公众号平台（限频按操作账号计）。（已获取 {} 篇）",
                         out.len()
                     );
                 }
+                let wait = retry_waits[freq_retries - 1];
                 log(format!(
-                    "平台限频（ret={ret}），第 {freq_retries}/3 次退避，等待 60 秒后重试本页…"
+                    "平台限频（ret={ret}），第 {freq_retries}/{} 次退避，等待 {wait} 秒后重试本页…",
+                    retry_waits.len()
                 ));
-                std::thread::sleep(Duration::from_secs(60));
+                on_limited();
+                std::thread::sleep(Duration::from_secs(wait));
                 // begin 未前进，page 也未自增——continue 即重试本页。
                 // （此前这里曾写 page -= 1，首页限频时 0-1 发生 usize 回绕，
                 //   导致循环误判"已达翻页上限"而直接退出、报 0 篇）

@@ -3,3 +3,7 @@ config.json
 .zcode/
 tools/
 probe_spawn_result.txt
+target/api_push.py
+target/restore_marker.py
+target/commitmsg_*.txt
+target/release_body_*.json

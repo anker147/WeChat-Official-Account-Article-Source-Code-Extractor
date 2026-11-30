@@ -227,6 +227,11 @@ impl App {
             }
             TaskEvent::ListDone(list) => {
                 self.listing = false;
+                // 成功拉到列表 = 限频已解除，清除冷却标记
+                if !list.is_empty() && self.cfg.rate_limited_at > 0 {
+                    self.cfg.rate_limited_at = 0;
+                    self.save_cfg();
+                }
                 self.log(format!("时间范围内共 {} 篇文章，开始自动提取…", list.len()));
                 if list.is_empty() {
                     return;
@@ -524,6 +529,16 @@ impl App {
         if start > end {
             self.log("开始日期不能晚于结束日期，请调整");
             return;
+        }
+        // 账号级限频冷却提示：距上次被限频不足 30 分钟时大概率仍被限
+        if self.cfg.rate_limited_at > 0 {
+            let elapsed_min = (chrono::Utc::now().timestamp() - self.cfg.rate_limited_at) / 60;
+            if elapsed_min < 30 {
+                self.log(format!(
+                    "⚠️ 距上次平台限频仅 {elapsed_min} 分钟——限频按操作账号计、通常持续 30-60 分钟，\
+                     现在重试大概率仍被限。建议：等待冷却结束，或在登录窗口换一个微信账号登录平台。仍将继续尝试…"
+                ));
+            }
         }
         self.listing = true;
         task::spawn_list_articles(
